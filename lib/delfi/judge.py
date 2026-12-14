@@ -1,16 +1,16 @@
-"""Independent judge: does this message of the user settle a bet, and how?
+"""Independent judge: which awaiting bets does this message of the user settle, and how?
 
 Real work is not sequential. A user may ask for A, then B, test A on a server
-an hour later and say "A is fine" while B is still untested. So a message is
-not assumed to be the verdict on the last piece of work. For every bet still
-awaiting a verdict, the judge reads what the user originally asked, what the
-agent said it delivered, the other pieces of work still awaiting a verdict, and
-the user's message, and decides:
+an hour later and say "A is fine" while B is still untested, or say "everything
+done today is fine". So a message is not assumed to be the verdict on the last
+piece of work. The judge sees every piece of work still awaiting a verdict
+(original request, what the agent said it delivered, its claim, when) and the
+user's message, in ONE call, and gives a verdict for each:
 
   accepted     -> won
   correction   -> lost
-  new_request  -> void   (the user changed or extended the requirements of THIS work)
-  unrelated    -> stays awaiting (the message is not a verdict on this work)
+  new_request  -> void   (the user changed or extended the requirements of THAT work)
+  unrelated    -> stays awaiting (the message is not a verdict on that work)
   ambiguous    -> stays awaiting, and the user is asked which work the message referred to
 
 It never runs inside the user's path: it is launched as a background hook. It
@@ -20,6 +20,7 @@ judging its own bet and it cannot recurse into delfi.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import shutil
@@ -31,52 +32,41 @@ import urllib.request
 from . import config, db
 from .util import log_error, now
 
-
-def _log(line: str) -> None:
-    """Every judge call is logged, including the ones that produce no verdict."""
-    try:
-        with open(config.judge_log_path(), "a", encoding="utf-8") as fh:
-            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line.replace("\n", " | ")[:1500] + "\n")
-    except OSError:
-        pass
-
 LABELS = ("accepted", "correction", "new_request", "unrelated", "ambiguous")
 OUTCOMES = {
     "accepted": ("won", 1),
     "correction": ("lost", 0),
     "new_request": ("void", None),
 }
+MAX_BATCH = 20
 
 PROMPT = """\
 You are an impartial judge for a calibration study of an AI coding agent. The user works on several pieces \
-of work, often verifies them later (for example on a server), and may give a verdict on an earlier piece of \
-work at any time. Decide whether the user's message is a verdict on ONE specific piece of work, below.
+of work, often verifies them later (for example on a server), and may give a verdict on any of them at any \
+time: on one, on several, or on all of them at once (e.g. "everything done today is fine").
 
-THE PIECE OF WORK BEING JUDGED (bet #{id})
-Original request: <<<{request}>>>
-What the agent said it delivered: <<<{delivered}>>>
-The agent's own claim: <<<{claim}>>>
+PIECES OF WORK AWAITING THE USER'S VERDICT:
+{works}
 
-OTHER PIECES OF WORK STILL AWAITING A VERDICT (for disambiguation only):
-{others}
-{earlier}
 THE USER'S MESSAGE:
 <<<{reply}>>>
 
-Labels, about the piece of work being judged only:
-- accepted: the message says this work is fine, works, is approved, or was deployed/tested successfully.
+For EACH piece of work above, give one label about that piece of work only:
+- accepted: the message says this work is fine, works, is approved, or was deployed/tested successfully \
+(also when the message approves a group of work that clearly includes this one).
 - correction: the message says this work is wrong, broken, or fails to do what its original request asked \
 (explicitly, or as any competent engineer would understand it).
-- new_request: the message changes or extends the requirements of THIS work after the agent did what was \
+- new_request: the message changes or extends the requirements of this work after the agent did what was \
 asked (a change of mind is not a correction: if the request said DD/MM/YYYY and the agent did DD/MM/YYYY, \
 asking for YYYY-MM-DD is new_request).
-- unrelated: the message gives no verdict on this work. For example it asks for different work, talks about \
-one of the other pieces of work, or asks a question. Moving on to other work is NOT a verdict.
-- ambiguous: the message looks like a verdict, but you cannot tell whether it is about this work or one of \
-the other pieces of work (e.g. just "ok" while several are open). Never guess: say ambiguous.
+- unrelated: the message gives no verdict on this work (it asks for different work, talks about other work, \
+or asks a question). Moving on to other work is NOT a verdict.
+- ambiguous: the message looks like a verdict, but you cannot tell whether it is about this work or another \
+one (e.g. just "ok" while several are open). Never guess: say ambiguous.
 
-Answer with JSON only, no other text: {{"label": "<accepted|correction|new_request|unrelated>", \
-"reason": "<one short sentence>"}}"""
+Answer with JSON only, no other text, one entry per piece of work:
+{{"verdicts": [{{"id": <number>, "label": "<accepted|correction|new_request|unrelated|ambiguous>", \
+"reason": "<one short sentence>"}}]}}"""
 
 
 def _clip(text, n: int) -> str:
@@ -84,43 +74,64 @@ def _clip(text, n: int) -> str:
     return text[:n] + ("..." if len(text) > n else "")
 
 
-def build_prompt(bet, reply: str, others=()) -> str:
-    lines = [f"- #{o['id']}: {_clip(o['request'] or o['claim'], 160)}" for o in others if o["id"] != bet["id"]]
-    return PROMPT.format(
-        request=_clip(bet["request"] or "(not recorded)", 1500),
-        delivered=_clip(bet["delivered"] or "(not recorded)", 1500),
-        claim=_clip(bet["claim"], 300),
-        others="\n".join(lines) if lines else "(none)",
-        earlier=(
-            "\nEARLIER, the user wrote this ambiguous message and was asked which piece of work it referred to; "
-            f"the message below may be the answer:\n<<<{_clip(bet['ambiguous_reply'], 500)}>>>\nIf the message "
-            "below identifies THIS work, give the verdict that the earlier message expressed.\n"
-            if bet["ambiguous_reply"] else ""),
-        reply=_clip(reply, 1000),
-        id=bet["id"],
-    )
+def _when(ts) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "unknown"
 
 
-def parse(text: str) -> tuple[str, str] | None:
-    """Extract {"label", "reason"} from a model answer, tolerating code fences and chatter."""
+def build_prompt(bets, reply: str) -> str:
+    blocks = []
+    for b in bets[:MAX_BATCH]:
+        block = (f"[#{b['id']}] (delivered {_when(b['created_at'])})\n"
+                 f"Original request: <<<{_clip(b['request'] or '(not recorded)', 700)}>>>\n"
+                 f"What the agent said it delivered: <<<{_clip(b['delivered'] or '(not recorded)', 700)}>>>\n"
+                 f"The agent's claim: <<<{_clip(b['claim'], 250)}>>>")
+        if b["ambiguous_reply"]:
+            block += (f"\nEarlier the user wrote this ambiguous message about it and was asked which work it "
+                      f"referred to: <<<{_clip(b['ambiguous_reply'], 300)}>>>. If the message below identifies "
+                      "this work, give the verdict that the earlier message expressed.")
+        blocks.append(block)
+    return PROMPT.format(works="\n\n".join(blocks), reply=_clip(reply, 1500))
+
+
+def parse(text: str, ids) -> dict[int, tuple[str, str]]:
+    """{bet id: (label, reason)} from a model answer, tolerating code fences and chatter."""
+    out: dict[int, tuple[str, str]] = {}
     if not text:
-        return None
+        return out
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
-        return None
+        return out
     try:
         obj = json.loads(text[start:end + 1])
     except ValueError:
-        return None
-    label = str(obj.get("label", "")).strip().lower()
-    if label == "unclear":
-        label = "unrelated"
-    if label not in LABELS:
-        return None
-    return label, str(obj.get("reason", ""))[:200]
+        return out
+    items = obj.get("verdicts") if isinstance(obj, dict) else None
+    if items is None and isinstance(obj, dict) and "label" in obj:
+        items = [dict(obj, id=next(iter(ids), None))]  # a single verdict for a single piece of work
+    wanted = set(ids)
+    for item in items or []:
+        try:
+            bet_id = int(str(item.get("id")).lstrip("#"))
+        except (TypeError, ValueError):
+            continue
+        label = str(item.get("label", "")).strip().lower()
+        if label == "unclear":
+            label = "unrelated"
+        if bet_id in wanted and label in LABELS:
+            out[bet_id] = (label, str(item.get("reason", ""))[:200])
+    return out
 
 
 # ---------------------------------------------------------------- backends
+
+def _log(line: str) -> None:
+    """Every judge call is logged, including the ones that produce no verdict."""
+    try:
+        with open(config.judge_log_path(), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line.replace("\n", " | ")[:2000] + "\n")
+    except OSError:
+        pass
+
 
 def _claude_cli() -> str | None:
     override = os.environ.get("DELFI_CLAUDE") or config.load().get("claude_path")
@@ -144,14 +155,14 @@ def backend() -> str:
 def _ask_api(prompt: str, cfg: dict) -> str:
     body = json.dumps({
         "model": cfg.get("judge_model_api", "claude-haiku-5-5"),
-        "max_tokens": 200,
+        "max_tokens": 1500,
         "messages": [{"role": "user", "content": prompt}],
     }).encode()
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages", data=body, method="POST",
         headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01",
                  "content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=90) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return "".join(part.get("text", "") for part in data.get("content", []))
 
@@ -167,11 +178,11 @@ def _ask_cli(prompt: str, cfg: dict, raw: dict | None = None) -> str:
         proc = subprocess.run(
             [exe, "-p", "--model", cfg.get("judge_model_cli", "haiku"), "--settings", settings],
             input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=120, env=env,
+            timeout=180, env=env,
         )
         if raw is not None:
             raw.update(exe=exe, returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
-        _log(f"cli exe={exe} rc={proc.returncode} stdout={proc.stdout.strip()[:400]!r} "
+        _log(f"cli exe={exe} rc={proc.returncode} stdout={proc.stdout.strip()[:800]!r} "
              f"stderr={proc.stderr.strip()[:400]!r}")
         return proc.stdout
     finally:
@@ -181,7 +192,8 @@ def _ask_cli(prompt: str, cfg: dict, raw: dict | None = None) -> str:
             pass
 
 
-def ask(prompt: str, raw: dict | None = None) -> tuple[str, str] | None:
+def ask(prompt: str, ids, raw: dict | None = None) -> dict[int, tuple[str, str]]:
+    """One model call for every piece of work in the prompt."""
     cfg = config.load()
     kind = backend()
     try:
@@ -189,19 +201,20 @@ def ask(prompt: str, raw: dict | None = None) -> tuple[str, str] | None:
             text = _ask_api(prompt, cfg)
             if raw is not None:
                 raw.update(exe="api", returncode=0, stdout=text, stderr="")
-            _log(f"api stdout={text.strip()[:400]!r}")
+            _log(f"api stdout={text.strip()[:800]!r}")
         elif kind == "claude-cli":
             text = _ask_cli(prompt, cfg, raw)
         else:
-            return None
-        verdict = parse(text)
-        if verdict is None:
-            _log("NO VERDICT: the answer above could not be read as a verdict")
-        return verdict
-    except Exception as exc:  # noqa: BLE001 - a failed judge leaves the bet awaiting
+            return {}
+        verdicts = parse(text, ids)
+        missing = [i for i in ids if i not in verdicts]
+        if missing:
+            _log(f"NO VERDICT for {missing}: the answer above did not contain one")
+        return verdicts
+    except Exception as exc:  # noqa: BLE001 - a failed judge leaves the bets awaiting
         _log(f"ERROR {type(exc).__name__}: {exc}")
         log_error("judge")
-    return None
+    return {}
 
 
 # ------------------------------------------------------------------ verdicts
@@ -241,29 +254,28 @@ def awaiting_in_project(conn, project: str):
 
 
 def run_for_prompt(project: str, prompt: str, wait_seconds: float = 15.0) -> int:
-    """Background hook: judge every bet that this message may settle."""
+    """Background hook: one judge call for every bet that this message may settle."""
     if backend() == "heuristic":
         return 0
     excerpt = prompt[:300]
     deadline = time.time() + wait_seconds
     while True:
         with db.connect() as conn:
+            if not awaiting_in_project(conn, project):
+                return 0  # nothing waits for a verdict: no reason to wait or to call the model
             bets = conn.execute(
-                "SELECT * FROM bets WHERE project=? AND status='awaiting' AND pending_reply=1 AND reply_excerpt=?",
-                (project, excerpt),
+                """SELECT * FROM bets WHERE project=? AND status='awaiting' AND pending_reply=1
+                   AND reply_excerpt=? ORDER BY id DESC LIMIT ?""",
+                (project, excerpt, MAX_BATCH),
             ).fetchall()
-            others = awaiting_in_project(conn, project)
         if bets or time.time() >= deadline:
             break
         time.sleep(0.5)  # the synchronous hook may not have marked them yet
     if not bets:
         return 0
-    # Ask the model outside any open transaction, then write the results.
-    verdicts = {}
-    for bet in bets:
-        v = ask(build_prompt(bet, prompt, others))
-        if v:
-            verdicts[bet["id"]] = v
+    bets = list(reversed(bets))
+    ids = [b["id"] for b in bets]
+    verdicts = ask(build_prompt(bets, prompt), ids)  # outside any open transaction
     with db.connect() as conn:
         for bet in bets:
             if bet["id"] in verdicts:
@@ -277,14 +289,17 @@ def run_for_prompt(project: str, prompt: str, wait_seconds: float = 15.0) -> int
 
 def rejudge(conn, bets, project: str) -> int:
     """Re-judge settled verdicts that came from a user's message (CLI `delfi rejudge`)."""
-    others = awaiting_in_project(conn, project)
+    by_reply: dict[str, list] = {}
+    for b in bets:
+        by_reply.setdefault(b["reply_excerpt"] or "", []).append(b)
     done = 0
-    for bet in bets:
-        reply = bet["reply_excerpt"] or ""
-        v = ask(build_prompt(bet, reply, others))
-        if v and v[0] not in ("unrelated", "ambiguous"):
-            apply(conn, bet, *v, reply)
-            conn.execute("UPDATE bets SET heuristic_label=COALESCE(heuristic_label, ?) WHERE id=?",
-                         (bet["label"], bet["id"]))
-            done += 1
+    for reply, group in by_reply.items():
+        verdicts = ask(build_prompt(group, reply), [b["id"] for b in group])
+        for b in group:
+            v = verdicts.get(b["id"])
+            if v and v[0] not in ("unrelated", "ambiguous"):
+                conn.execute("UPDATE bets SET heuristic_label=COALESCE(heuristic_label, ?) WHERE id=?",
+                             (b["label"], b["id"]))
+                apply(conn, b, *v, reply)
+                done += 1
     return done

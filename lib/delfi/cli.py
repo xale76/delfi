@@ -49,6 +49,17 @@ def cmd_bet(args) -> int:
     with db.connect() as conn:
         session = _session_for_cwd(conn)
         project = session["project"] if session else project_of(os.getcwd())
+        if args.kind == "task" and session is not None:
+            current = conn.execute("SELECT * FROM bets WHERE session_id=? AND kind='task' AND status='open' "
+                                   "ORDER BY id DESC LIMIT 1", (session["session_id"],)).fetchone()
+            if current is not None:
+                _out(f"delfi: task bet #{current['id']} is already open for the work in progress "
+                     f"(\"{current['claim'][:60]}\"). No new bet registered: carry on with the work.")
+                return 0
+        if args.kind in ("command", "behavior") and session is not None:
+            # A new prediction about "the next command" replaces an older one that never ran.
+            conn.execute("UPDATE bets SET status='void', label='superseded', resolver='timeout', resolved_at=? "
+                         "WHERE session_id=? AND kind=? AND status='armed'", (now(), session["session_id"], args.kind))
         if args.kind == "task":
             status, category = "open", "task:unknown"
         elif args.kind == "command":
@@ -304,12 +315,13 @@ def cmd_doctor(args) -> int:
     if kind == "heuristic":
         _out("No model available: install the claude CLI or set ANTHROPIC_API_KEY. Verdicts use keywords only.")
         return 1
-    fake = {"id": 0, "request": "Make hello.py print today's date as DD/MM/YYYY.",
+    fake = {"id": 1, "created_at": _t.time(), "request": "Make hello.py print today's date as DD/MM/YYYY.",
             "delivered": "Created hello.py; it prints 14/12/2026.", "claim": "hello.py prints the date",
             "ambiguous_reply": None}
     raw: dict = {}
     started = _t.time()
-    verdict = judge.ask(judge.build_prompt(fake, "perfect, it works"), raw)
+    verdicts = judge.ask(judge.build_prompt([fake], "perfect, it works"), [1], raw)
+    verdict = verdicts.get(1)
     elapsed = _t.time() - started
     _out(f"executable:  {raw.get('exe')}")
     _out(f"exit code:   {raw.get('returncode')}")

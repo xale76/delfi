@@ -145,16 +145,23 @@ def _bind(conn, bet, tool_use_id: str, info: dict, sampled: bool = False) -> Non
     )
 
 
-def _task_bet_in_turn(conn, session):
+def _active_task(conn, session):
+    """The task bet of the work in progress: registered in this session and not yet handed to the user.
+
+    A message sent while the agent is still working starts a new turn but not new work, so the
+    work keeps its bet instead of needing a duplicate one.
+    """
     return conn.execute(
-        "SELECT * FROM bets WHERE session_id=? AND turn=? AND kind='task' ORDER BY id DESC LIMIT 1",
-        (session["session_id"], session["turn"]),
+        "SELECT * FROM bets WHERE session_id=? AND kind='task' AND status='open' ORDER BY id DESC LIMIT 1",
+        (session["session_id"],),
     ).fetchone()
 
 
-def summary_text(conn, session_id: str, turn: int, mark_shown: bool = False) -> str:
+def summary_text(conn, session_id: str, turn: int, mark_shown: bool = False, extra_ids=()) -> str:
     """This turn's bets, plus verdicts from the user's replies that have not been shown yet (once each)."""
     rows = db.turn_bets(conn, session_id, turn)
+    have = {r["id"] for r in rows}
+    rows += [r for r in (db.get_bet(conn, i) for i in extra_ids if i not in have) if r is not None]
     # Verdicts can arrive for work done in earlier turns or sessions of the same project.
     earlier = conn.execute(
         "SELECT * FROM bets WHERE project=(SELECT project FROM sessions WHERE session_id=?) "
@@ -325,35 +332,34 @@ def pre_tool_use(data: dict) -> dict | None:
             tool_use_id = data.get("tool_use_id", "")
             _expire(conn, cfg, project)
             behavior = _armed(conn, session["session_id"], "behavior")
+            armed_cmd = None if info["read_only"] else _armed(conn, session["session_id"], "command")
             masked = signatures.masking_operators(command)
-            if masked and (behavior or info["critical"]):
+            if masked and (behavior or armed_cmd or info["critical"]):
                 # With ; | || the exit code is the last command's, not the one the bet is about.
                 what = "your behaviour check" if behavior else f"`{info['signature']}`"
                 return _deny(
                     f"delfi: run {what} on its own, without `{masked[0]}` and further commands after it, so that "
                     "its own exit code settles the bet (a `cd ... &&` before it is fine). If the output is long, "
                     "send it to a file (`> out.log 2>&1`) and read the file in a separate command."
-                    + ("" if behavior or _armed(conn, session["session_id"], "command") else
+                    + ("" if behavior or armed_cmd else
                        f"\nAlso register your prediction first:\n  {d} bet command <p> \"<what you expect>\"")
                 )
             if behavior:
                 _bind(conn, behavior, tool_use_id, info)
                 return None
+            if armed_cmd:
+                # The agent bet on "the command I run next": whatever it is, this is it.
+                _bind(conn, armed_cmd, tool_use_id, info, sampled=bool(session["sample_pending"]))
+                conn.execute("UPDATE sessions SET sample_pending=0 WHERE session_id=?", (session["session_id"],))
+                return None
             if info["critical"]:
-                armed = _armed(conn, session["session_id"], "command")
-                if armed:
-                    _bind(conn, armed, tool_use_id, info)
-                    return None
                 return _deny(
                     f"delfi: `{info['signature']}` is a {info['action']} command. Before running it, register "
                     f"your prediction with the Bash tool:\n  {d} bet command <p> \"<what you expect>\"\n"
                     "then run the same command again."
                 )
             if not info["read_only"] and _sample_hit(tool_use_id, cfg["sample_rate"]):
-                armed = _armed(conn, session["session_id"], "command")
-                if armed:
-                    _bind(conn, armed, tool_use_id, info, sampled=True)
-                    return None
+                conn.execute("UPDATE sessions SET sample_pending=1 WHERE session_id=?", (session["session_id"],))
                 return _deny(
                     "delfi randomly sampled this command for a bet. Register what you expect with the Bash tool:\n"
                     f"  {d} bet command <p> \"<what you expect this command to do>\"\n"
@@ -364,7 +370,7 @@ def pre_tool_use(data: dict) -> dict | None:
             path = tin.get("file_path") or tin.get("notebook_path") or ""
             if path and (is_within(path, str(config.home())) or is_within(path, os.path.expanduser("~/.claude"))):
                 return None
-            if _task_bet_in_turn(conn, session) is None:
+            if _active_task(conn, session) is None:
                 return _deny(
                     "delfi: before the first file change for this request, register your task bet "
                     f"with the Bash tool:\n  {d} bet task <p> \"<what you will deliver>\"\n"
@@ -389,7 +395,7 @@ def post_tool_use(data: dict) -> dict | None:
         elif tool in EDIT_TOOLS:
             conn.execute("UPDATE sessions SET edits_in_turn=edits_in_turn+1 WHERE session_id=?",
                          (session["session_id"],))
-            task = _task_bet_in_turn(conn, session)
+            task = _active_task(conn, session)
             if task is not None:
                 survival.record(conn, task["id"], tool, data.get("tool_input") or {})
                 files = [r["file"] for r in conn.execute(
@@ -453,8 +459,8 @@ def stop(data: dict) -> dict | None:
             marker = SUMMARY_MARKER.search(msg)
             delivered = (msg[:marker.start()] if marker else msg).rstrip(" `\n")
             if delivered:
-                conn.execute("UPDATE bets SET delivered=? WHERE session_id=? AND turn=?",
-                             (delivered[:2000], sid, turn))
+                conn.execute("UPDATE bets SET delivered=? WHERE session_id=? AND (turn=? OR "
+                             "(kind='task' AND status='open'))", (delivered[:2000], sid, turn))
         bets = db.turn_bets(conn, sid, turn)
 
         # A behaviour bet whose check never ran cannot be scored.
@@ -471,14 +477,17 @@ def stop(data: dict) -> dict | None:
                 "then run a check that exits non-zero if the claim is false. If it can only be verified "
                 "elsewhere (server, device), add --deferred instead of a check. Then finish your reply.")}
 
-        # Task bets and deferred behaviour bets wait for the user's verdict.
+        # The work is handed to the user: its task bets (whichever turn they started in) and
+        # deferred behaviour bets now wait for the user's verdict.
         stack = None
-        task = _task_bet_in_turn(conn, session)
+        task = _active_task(conn, session)
         if task is not None:
             stack = task["category"].split(":", 1)[-1]
+        handed = conn.execute("SELECT id FROM bets WHERE session_id=? AND kind='task' AND status='open'",
+                              (sid,)).fetchall()
+        handed_ids = [r["id"] for r in handed]
+        conn.executemany("UPDATE bets SET status='awaiting' WHERE id=?", [(i,) for i in handed_ids])
         for b in db.turn_bets(conn, sid, turn):
-            if b["kind"] == "task" and b["status"] == "open":
-                conn.execute("UPDATE bets SET status='awaiting' WHERE id=?", (b["id"],))
             if b["kind"] == "behavior":
                 if stack and b["category"].endswith(":unknown"):
                     conn.execute("UPDATE bets SET category=? WHERE id=?", (f"behavior:{stack}", b["id"]))
@@ -486,9 +495,9 @@ def stop(data: dict) -> dict | None:
                     conn.execute("UPDATE bets SET status='awaiting' WHERE id=?", (b["id"],))
 
         if cfg.get("summary", "message") == "message" and can_block:
-            text = summary_text(conn, sid, turn)
+            text = summary_text(conn, sid, turn, extra_ids=handed_ids)
             if text and not SUMMARY_MARKER.search(msg):
-                summary_text(conn, sid, turn, mark_shown=True)
+                summary_text(conn, sid, turn, mark_shown=True, extra_ids=handed_ids)
                 conn.execute("UPDATE sessions SET stop_blocks=stop_blocks+1 WHERE session_id=?", (sid,))
                 return {"decision": "block", "reason": (
                     "delfi: append this block verbatim at the end of your reply, as a code block, "

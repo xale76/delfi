@@ -51,8 +51,10 @@ Real work isn't sequential. You may ask for A, then B, test A on a server an hou
 and say *"A is fine"* while B is still untested. So a bet waits for **your** verdict on
 **that** work for up to 7 days, across turns and sessions.
 
-For every bet still waiting, an independent judge reads four things: your original request,
-what the agent said it delivered, the other open work and your message. It then decides:
+For every bet still waiting, an independent judge reads your original request and what the agent
+said it delivered, together with your message. It reads all open work in one call, so a single
+message such as *"everything done today is fine"* can settle several bets at once. For each
+bet it then decides:
 
 | Verdict | Effect |
 |---|---|

@@ -1,7 +1,7 @@
 {
   "name": "delfi",
   "displayName": "delfi",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Know thyself, for AI agents. Claude states calibrated probabilities before acting, reality settles every prediction, and you learn where its confidence holds.",
   "author": {
     "name": "xale76",

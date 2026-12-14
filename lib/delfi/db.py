@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS fingerprints (
 
 # Columns added after 0.1.0. Existing databases are upgraded in place.
 MIGRATIONS = {
-    "sessions": {"last_prompt": "TEXT", "transcript_path": "TEXT"},
+    "sessions": {"last_prompt": "TEXT", "transcript_path": "TEXT", "sample_pending": "INTEGER"},
     "bets": {
         "request": "TEXT",          # the user's request that started the turn (local only)
         "delivered": "TEXT",        # what the agent said it delivered (local only)

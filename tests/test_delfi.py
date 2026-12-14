@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -328,6 +329,24 @@ class EndToEndTests(Sandbox):
                                               tool_use_id="c4")))
         self.assertEqual(signatures.masking_operators('echo "a; b | c" && dotnet build'), [])
 
+    def test_command_bet_binds_to_the_next_command_whatever_it_is(self):
+        """Fourth real test: #52-#58 bet on commands delfi did not consider critical, and never bound."""
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="avvia il server e prova")
+        self.cli("bet", "command", "0.7", "the server starts")
+        self.cli("bet", "command", "0.8", "the server starts on port 8000")   # replaces the first
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "git status"},
+                                    tool_use_id="r0"))                         # read-only: not the bet's command
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Bash",
+                                    tool_input={"command": "python run_server.py --port 8000"}, tool_use_id="r1"))
+        self.hook("post_tool_use", tool_name="Bash", tool_use_id="r1", tool_response={})
+        with db.connect() as conn:
+            rows = conn.execute("SELECT claim, status, label, category FROM bets ORDER BY id").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [
+            ("the server starts", "void", "superseded", "command:pending"),
+            ("the server starts on port 8000", "won", "exit 0", "run:python"),
+        ])
+
     def test_transcript_settles_a_bet_whose_event_was_lost(self):
         log = self.tmp / "transcript.jsonl"
         log.write_text("", encoding="utf-8")
@@ -386,10 +405,28 @@ class JudgeTests(Sandbox):
         self.hook("stop", last_assistant_message=delivered + "\n── delfi ──", stop_hook_active=False)
 
     def use_model(self, decide):
-        """Judge available; `decide(prompt)` plays the model."""
+        """Judge available. `decide(work_block, message, prompt)` plays the model for each piece of work.
+
+        The fake follows the real contract: ONE call per message, a verdict per bet id.
+        """
         self.no_model.stop()
+        self.model_calls = 0
+
+        def fake_ask(prompt, ids, raw=None):
+            self.model_calls += 1
+            works = prompt.split("PIECES OF WORK AWAITING THE USER'S VERDICT:", 1)[1].split("THE USER'S MESSAGE:")[0]
+            message = prompt.split("THE USER'S MESSAGE:", 1)[1].split("For EACH piece", 1)[0]
+            out = {}
+            for block in re.split(r"\n(?=\[#\d+\])", works.strip()):
+                m = re.match(r"\[#(\d+)\]", block)
+                if m and int(m.group(1)) in ids:
+                    verdict = decide(block, message, prompt)
+                    if verdict:
+                        out[int(m.group(1))] = verdict
+            return out
+
         mock.patch.object(judge, "backend", return_value="claude-cli").start()
-        mock.patch.object(judge, "ask", side_effect=decide).start()
+        mock.patch.object(judge, "ask", side_effect=fake_ask).start()
 
     def bet_of(self, claim_part):
         with db.connect() as conn:
@@ -397,6 +434,8 @@ class JudgeTests(Sandbox):
 
     def work(self, request, claim, delivered, p="0.8"):
         self.hook("user_prompt_submit", prompt=request)
+        if hasattr(self, "model_calls"):
+            self.hook("judge_reply", prompt=request)  # the background judge runs during the turn
         self.cli("bet", "task", p, claim)
         self.hook("stop", last_assistant_message=delivered + "\n── delfi ──", stop_hook_active=False)
 
@@ -407,7 +446,7 @@ class JudgeTests(Sandbox):
         reply = "il formato deve essere aaaa-mm-gg"
         seen = {}
 
-        def decide(prompt):
+        def decide(block, message, prompt):
             seen["prompt"] = prompt
             return ("new_request", "The user changed a format they had specified themselves.")
 
@@ -427,9 +466,7 @@ class JudgeTests(Sandbox):
 
     def test_interleaved_work_verified_later(self):
         """Second real test: A, then B, then "A is ok" after testing A on the server; B still untested."""
-        def decide(prompt):
-            judged = prompt.split("THE PIECE OF WORK BEING JUDGED", 1)[1].split("OTHER PIECES", 1)[0]
-            message = prompt.rsplit("THE USER'S MESSAGE:", 1)[1]
+        def decide(judged, message, prompt):
             about_a = "mittente" in message
             is_a = "Da/SMTP" in judged
             if "log delle email senza oggetto" in message:      # starting B is no verdict on A
@@ -464,7 +501,7 @@ class JudgeTests(Sandbox):
         import threading
         import time as _time
         self.hook("session_start", source="startup")
-        self.use_model(lambda prompt: ("accepted", "The user says it is fine."))
+        self.use_model(lambda *a: ("accepted", "The user says it is fine."))
         self.work("sposta il controllo oggetto vuoto", "controllo oggetto vuoto", "Fatto, zip 1131.")
         self.hook("user_prompt_submit", prompt="ok a posto")
         late = threading.Thread(target=lambda: (_time.sleep(1.0), self.hook("judge_reply", prompt="ok a posto")))
@@ -476,13 +513,48 @@ class JudgeTests(Sandbox):
         self.assertLess(_time.time() - started, 10)
         self.assertIn("controllo oggetto vuoto  (80%) ✓ won", stop["reason"])
 
+    def test_one_message_settles_several_bets_in_one_call(self):
+        """Fourth real test: "ok per tutte le cose fatte oggi" with many bets awaiting."""
+        self.hook("session_start", source="startup")
+        self.use_model(lambda *a: ("accepted", "The user approves everything done today."))
+        for i in range(5):
+            self.work(f"richiesta {i}", f"lavoro {i}", f"Fatto il lavoro {i}.")
+        verdict = "ok per me questa versione è ok per tutte le cose fatte oggi"
+        self.model_calls = 0
+        self.hook("user_prompt_submit", prompt=verdict)
+        self.hook("judge_reply", prompt=verdict)
+        self.assertEqual(self.model_calls, 1)
+        for i in range(5):
+            self.assertEqual(self.bet_of(f"lavoro {i}")["status"], "won")
+        stop = self.hook("stop", last_assistant_message="Bene.", stop_hook_active=False)
+        for i in range(5):
+            self.assertIn(f"lavoro {i}  (80%) ✓ won", stop["reason"])
+
+    def test_message_while_working_keeps_the_same_task_bet(self):
+        """Fourth real test: #49 and #50 were duplicates of #51, left open forever."""
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="rifai il grafico")
+        self.cli("bet", "task", "0.8", "grafico rifatto")
+        f = self.project / "chart.py"
+        edit = {"file_path": str(f), "content": "draw_chart(points, single_day_note=True)\n"}
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Write", tool_input=edit, tool_use_id="w1"))
+        # The user writes while the agent is still working: a new turn, not new work.
+        self.hook("user_prompt_submit", prompt="ah, metti anche la legenda")
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Write", tool_input=edit, tool_use_id="w2"))
+        code, out = self.cli("bet", "task", "0.8", "grafico con legenda")
+        self.assertIn("already open", out)
+        self.hook("stop", last_assistant_message="Fatto il grafico con la legenda.\n── delfi ──",
+                  stop_hook_active=False)
+        with db.connect() as conn:
+            tasks = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchall()
+        self.assertEqual([(t["claim"], t["status"]) for t in tasks], [("grafico rifatto", "awaiting")])
+        self.assertIn("legenda", tasks[0]["delivered"])
+
     def test_ambiguous_message_asks_which_work(self):
-        def decide(prompt):
-            message = prompt.rsplit("THE USER'S MESSAGE:", 1)[1]
-            judged = prompt.split("THE PIECE OF WORK BEING JUDGED", 1)[1].split("OTHER PIECES", 1)[0]
+        def decide(judged, message, prompt):
             if message.strip().startswith("<<<ok>>>"):
                 return ("ambiguous", "Two pieces of work are open.")
-            if "il primo" in message and "EARLIER, the user wrote" in prompt:
+            if "il primo" in message and "ambiguous message about it" in judged:
                 return ("accepted", "Answer to the clarification.") if "filtro data" in judged else \
                        ("unrelated", "Not this one.")
             return ("unrelated", "-")
@@ -513,7 +585,7 @@ class JudgeTests(Sandbox):
     def test_bets_command_shows_verdicts_for_audit(self):
         request = "Crea hello.py che stampa la data in formato gg/mm/aaaa"
         self.turn_with_task(request, "Fatto: stampa 14/12/2026.")
-        self.use_model(lambda prompt: ("new_request", "User changed their own format."))
+        self.use_model(lambda *a: ("new_request", "User changed their own format."))
         self.hook("user_prompt_submit", prompt="il formato deve essere aaaa-mm-gg")
         self.hook("judge_reply", prompt="il formato deve essere aaaa-mm-gg")
         self.cli("bet", "command", "0.8", "tests pass")
@@ -564,7 +636,7 @@ class JudgeTests(Sandbox):
 
     def test_real_correction_stays_lost(self):
         self.turn_with_task("Stampa la data in formato gg/mm/aaaa", "Fatto: stampa 2026-12-14.")
-        self.use_model(lambda prompt: ("correction", "Format differs from the request."))
+        self.use_model(lambda *a: ("correction", "Format differs from the request."))
         self.hook("user_prompt_submit", prompt="avevo chiesto gg/mm/aaaa")
         self.hook("judge_reply", prompt="avevo chiesto gg/mm/aaaa")
         with db.connect() as conn:
@@ -619,10 +691,12 @@ class JudgeTests(Sandbox):
         self.assertIn("PROBLEM", out)
 
     def test_parse_is_robust(self):
-        self.assertEqual(judge.parse('```json\n{"label": "Accepted", "reason": "ok"}\n```'), ("accepted", "ok"))
-        self.assertEqual(judge.parse('{"label": "ambiguous", "reason": "two open"}'), ("ambiguous", "two open"))
-        self.assertIsNone(judge.parse('{"label": "maybe"}'))
-        self.assertIsNone(judge.parse("no json here"))
+        batch = '```json\n{"verdicts": [{"id": 3, "label": "Accepted", "reason": "ok"},' \
+                ' {"id": "#4", "label": "ambiguous", "reason": "two open"}, {"id": 9, "label": "accepted"}]}\n```'
+        self.assertEqual(judge.parse(batch, [3, 4]), {3: ("accepted", "ok"), 4: ("ambiguous", "two open")})
+        self.assertEqual(judge.parse('{"label": "unclear", "reason": "-"}', [7]), {7: ("unrelated", "-")})
+        self.assertEqual(judge.parse('{"verdicts": [{"id": 3, "label": "maybe"}]}', [3]), {})
+        self.assertEqual(judge.parse("no json here", [3]), {})
 
     @unittest.skipIf(os.name == "nt", "fake CLI is a POSIX script")
     def test_cli_backend_disables_hooks(self):
@@ -640,7 +714,7 @@ class JudgeTests(Sandbox):
         with mock.patch.dict(os.environ, {"DELFI_CLAUDE": str(fake)}):
             os.environ.pop("ANTHROPIC_API_KEY", None)
             self.assertEqual(judge.backend(), "claude-cli")
-            self.assertEqual(judge.ask("prompt"), ("accepted", "approved"))
+            self.assertEqual(judge.ask("prompt", [5]), {5: ("accepted", "approved")})
         text = log.read_text()
         self.assertIn("-p --model haiku --settings", text)
         self.assertIn("DELFI_DISABLED=1", text)
