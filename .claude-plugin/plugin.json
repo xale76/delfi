@@ -1,11 +1,20 @@
 {
   "name": "delfi",
   "displayName": "delfi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Know thyself, for AI agents. Claude states calibrated probabilities before acting, reality settles every prediction, and you learn where its confidence holds.",
   "author": {
-    "name": "delfi authors"
+    "name": "xale76",
+    "url": "https://github.com/xale76"
   },
   "license": "MIT",
-  "keywords": ["calibration", "honesty", "forecasting", "agents", "evaluation"]
+  "keywords": [
+    "calibration",
+    "honesty",
+    "forecasting",
+    "agents",
+    "evaluation"
+  ],
+  "homepage": "https://github.com/xale76/delfi",
+  "repository": "https://github.com/xale76/delfi"
 }

@@ -45,6 +45,27 @@ Line survival adds a fourth, secondary signal. delfi fingerprints the lines Clau
 24 hours it measures how many are still intact, with no git required. Line endings,
 indentation and path case are normalised, so Windows and macOS give the same results.
 
+### How your verdicts are judged
+
+Real work isn't sequential. You may ask for A, then B, test A on a server an hour later
+and say *"A is fine"* while B is still untested. So a bet waits for **your** verdict on
+**that** work for up to 7 days, across turns and sessions.
+
+For every bet still waiting, an independent judge reads four things: your original request,
+what the agent said it delivered, the other open work and your message. It then decides:
+
+| Verdict | Effect |
+|---|---|
+| accepted | won |
+| correction | lost |
+| change of requirements | void: changing your mind is not the agent's mistake |
+| not about this work | the bet keeps waiting |
+| ambiguous | the bet keeps waiting, and delfi asks you which work you meant |
+
+The judge is a separate model call with every hook disabled, so the agent never judges its
+own bet. A keyword label is stored next to every verdict, so the error rate of the naive
+method can be measured.
+
 ### Design principles
 
 - **Claude never chooses when to bet.** Hooks block the tool call until a bet exists, and they
@@ -123,16 +144,13 @@ repository hash and the ISO week.
 
 These are known, and listed so you can judge the data:
 
-- **Verdicts come from your messages, judged in context.** Real work isn't sequential. You may ask
-  for A, then B, test A on a server an hour later and say "A is fine". For every bet still
-  awaiting a verdict, an independent judge reads your original request, what the agent said
-  it delivered, the other open work and your message. It then decides: *accepted*, *correction*,
-  *change of requirements* (void), *not about this work* (the bet stays open) or *ambiguous*
-  (delfi asks you which work you meant). The judge is a separate model call with every hook
-  disabled, so the agent never judges its own bet. It needs the `claude` CLI or an
-  `ANTHROPIC_API_KEY`. Without either, keywords judge only the latest delivered work and never
-  close a bet by exclusion. A keyword label is stored next to every verdict, so its error rate
-  can be measured.
+- **The judge is a model, and models make mistakes.** Every decision is stored with its reason
+  (`/delfi:bets <id>`) and every call is logged to `~/.delfi/judge.log`. A wrong verdict can be
+  voided with `/delfi:void` or corrected with `delfi settle <id> won|lost|void`, and
+  `/delfi:bets --sample 20` draws a random sample for a manual audit. The judge needs the `claude`
+  CLI or an `ANTHROPIC_API_KEY`. Without either, only a keyword classifier is left: it judges
+  only the latest delivered work, and only clear acceptances or corrections. Check which
+  one you have with `/delfi:doctor`.
 - **The probability shows in the tool call line.** The summary hides the task probability, but
   `delfi bet task 0.75 ...` is visible if you expand the tool call. For the cleanest judgment
   data, don't look.

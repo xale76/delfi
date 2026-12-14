@@ -2,7 +2,8 @@
   "name": "delfi",
   "description": "delfi: calibrated confidence for Claude Code, verified by reality.",
   "owner": {
-    "name": "delfi authors"
+    "name": "xale76",
+    "url": "https://github.com/xale76"
   },
   "plugins": [
     {
