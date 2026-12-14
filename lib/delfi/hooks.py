@@ -123,15 +123,19 @@ def _task_bet_in_turn(conn, session):
     ).fetchone()
 
 
-def summary_text(conn, session_id: str, turn: int) -> str:
+def summary_text(conn, session_id: str, turn: int, mark_shown: bool = False) -> str:
+    """This turn's bets, plus verdicts from the user's replies that have not been shown yet (once each)."""
     rows = db.turn_bets(conn, session_id, turn)
-    rows += conn.execute(
+    earlier = conn.execute(
         "SELECT * FROM bets WHERE session_id=? AND turn<? AND resolved_at IS NOT NULL AND resolved_at >= ? "
-        "AND resolver IN ('user-reply','judge') ORDER BY id",
-        (session_id, turn, now() - 3600),
+        "AND resolver IN ('user-reply','judge') AND COALESCE(shown, 0)=0 ORDER BY id",
+        (session_id, turn, now() - 86400),
     ).fetchall()
+    rows += earlier
     if not rows:
         return ""
+    if mark_shown and earlier:
+        conn.executemany("UPDATE bets SET shown=1 WHERE id=?", [(r["id"],) for r in earlier])
     seen, lines = set(), ["── delfi ──"]
     for r in rows:
         if r["id"] in seen:
@@ -155,31 +159,37 @@ def session_start(data: dict) -> dict | None:
     project = project_of(data.get("cwd"))
     if _disabled(cfg, project):
         return None
-    d = delfi_cmd()
     with db.connect() as conn:
         session = db.touch_session(conn, data["session_id"], project, data.get("model"))
         _expire(conn, cfg, project)
         survival.check_due(conn, project, cfg["survival_hours"])
-        parts = [protocol()]
-        pending = conn.execute(
-            """SELECT * FROM bets WHERE project=? AND status='awaiting' AND session_id != ?
-               ORDER BY id DESC LIMIT 5""",
-            (project, session["session_id"]),
-        ).fetchall()
-        if pending:
-            items = "\n".join(f"  #{r['id']} {r['kind']}: {r['claim']}" for r in pending)
-            parts.append(
-                "Unresolved bets from earlier sessions are waiting for the user's verdict:\n" + items +
-                "\nAt a natural moment, ask the user ONCE, briefly, how these went. Record exactly what they say "
-                f"with `{d} settle <id> won|lost|void` (void if it was a change of requirements, not a mistake). "
-                "Do not guess: if the user does not say, leave them open."
-            )
-        if cfg.get("phase") == "feedback":
-            rows = conn.execute("SELECT * FROM bets WHERE project=?", (project,)).fetchall()
-            prof = scoring.profile(rows, cfg["survival_threshold"])
-            if prof:
-                parts.append(prof)
-    return _context("SessionStart", "\n\n".join(parts))
+        text = session_context(conn, cfg, project, session["session_id"])
+    return _context("SessionStart", text)
+
+
+def session_context(conn, cfg: dict, project: str, session_id: str | None) -> str:
+    """Everything the agent is told at session start. Also shown by `delfi profile --full`."""
+    d = delfi_cmd()
+    parts = [protocol()]
+    pending = conn.execute(
+        """SELECT * FROM bets WHERE project=? AND status='awaiting' AND COALESCE(session_id, '') != ?
+           ORDER BY id DESC LIMIT 5""",
+        (project, session_id or ""),
+    ).fetchall()
+    if pending:
+        items = "\n".join(f"  #{r['id']} {r['kind']}: {r['claim']}" for r in pending)
+        parts.append(
+            "Unresolved bets from earlier sessions are waiting for the user's verdict:\n" + items +
+            "\nAt a natural moment, ask the user ONCE, briefly, how these went. Record exactly what they say "
+            f"with `{d} settle <id> won|lost|void` (void if it was a change of requirements, not a mistake). "
+            "Do not guess: if the user does not say, leave them open."
+        )
+    if cfg.get("phase") == "feedback":
+        rows = conn.execute("SELECT * FROM bets WHERE project=?", (project,)).fetchall()
+        prof = scoring.profile(rows, cfg["survival_threshold"])
+        if prof:
+            parts.append(prof)
+    return "\n\n".join(parts)
 
 
 def user_prompt_submit(data: dict) -> dict | None:
@@ -345,7 +355,12 @@ def stop(data: dict) -> dict | None:
         msg = data.get("last_assistant_message") or ""
         if msg:
             # What the agent says it delivered: context for the judge (local only, never exported).
-            conn.execute("UPDATE bets SET delivered=? WHERE session_id=? AND turn=?", (msg[:2000], sid, turn))
+            # The delfi summary block itself is noise for the judge, so it is cut off.
+            marker = SUMMARY_MARKER.search(msg)
+            delivered = (msg[:marker.start()] if marker else msg).rstrip(" `\n")
+            if delivered:
+                conn.execute("UPDATE bets SET delivered=? WHERE session_id=? AND turn=?",
+                             (delivered[:2000], sid, turn))
         bets = db.turn_bets(conn, sid, turn)
 
         # A behaviour bet whose check never ran cannot be scored.
@@ -379,6 +394,7 @@ def stop(data: dict) -> dict | None:
         if cfg.get("summary", "message") == "message" and can_block:
             text = summary_text(conn, sid, turn)
             if text and not SUMMARY_MARKER.search(msg):
+                summary_text(conn, sid, turn, mark_shown=True)
                 conn.execute("UPDATE sessions SET stop_blocks=stop_blocks+1 WHERE session_id=?", (sid,))
                 return {"decision": "block", "reason": (
                     "delfi: append this block verbatim at the end of your reply, as a code block, "

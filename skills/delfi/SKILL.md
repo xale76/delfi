@@ -45,5 +45,5 @@ Never guess a verdict.
 
 ## Other commands
 
-`delfi report`, `delfi profile`, `delfi status`, `delfi void [id]`, `delfi summary`,
+`delfi report`, `delfi bets [id]`, `delfi profile`, `delfi status`, `delfi void [id]`, `delfi summary`,
 `delfi export --dry-run`, `delfi phase`, `delfi off` / `delfi on`.

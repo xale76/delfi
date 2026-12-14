@@ -355,6 +355,71 @@ class JudgeTests(Sandbox):
         self.assertIn("changed a format", bet["judge_reason"])
         self.assertIn("void", summary)
 
+    def test_bets_command_shows_verdicts_for_audit(self):
+        request = "Crea hello.py che stampa la data in formato gg/mm/aaaa"
+        self.turn_with_task(request, "Fatto: stampa 14/12/2026.")
+        with mock.patch.object(judge, "backend", return_value="claude-cli"), \
+             mock.patch.object(judge, "ask", return_value=("new_request", "User changed their own format.")):
+            self.hook("user_prompt_submit", prompt="il formato deve essere aaaa-mm-gg")
+            self.hook("judge_reply", prompt="il formato deve essere aaaa-mm-gg")
+        self.cli("bet", "command", "0.8", "tests pass")
+
+        code, out = self.cli("bets")
+        self.assertEqual(code, 0)
+        self.assertIn("new_request (keywords: correction)", out)
+        self.assertIn("tests pass", out)
+        self.assertLess(out.index("tests pass"), out.index("hello.py prints"))  # newest first
+
+        with db.connect() as conn:
+            task_id = conn.execute("SELECT id FROM bets WHERE kind='task'").fetchone()["id"]
+        code, out = self.cli("bets", str(task_id))
+        for text in (request, "il formato deve essere aaaa-mm-gg", "User changed their own format", "90%"):
+            self.assertIn(text, out)
+        self.assertIn("delivered  Fatto: stampa 14/12/2026.\n", out)  # summary block cut off
+
+        code, out = self.cli("bets", "--disagree")
+        self.assertIn("hello.py prints", out)
+        self.assertNotIn("tests pass", out)
+        code, out = self.cli("bets", "--kind", "command")
+        self.assertNotIn("hello.py prints", out)
+        code, out = self.cli("bets", "--sample", "5")
+        self.assertIn("claim", out)
+        code, out = self.cli("bets", "999")
+        self.assertEqual(code, 1)
+
+    def test_reply_verdict_is_shown_once(self):
+        """Screenshot bug: the verdict of #5 was repeated at the end of the /delfi:bets turn."""
+        self.turn_with_task("fai x", "Fatto x.")
+        self.hook("user_prompt_submit", prompt="perfetto")           # settles the task bet
+        stop = self.hook("stop", last_assistant_message="Ok.", stop_hook_active=False)
+        self.assertIn("✓ won", stop["reason"])                        # shown at the end of this turn
+        self.assertIsNone(self.hook("stop", last_assistant_message="Ok.\n── delfi ──\n#1 ...",
+                                    stop_hook_active=True))
+        self.hook("user_prompt_submit", prompt="/delfi:bets")         # next turn, no new bets
+        self.assertIsNone(self.hook("stop", last_assistant_message="(table)", stop_hook_active=False))
+
+    def test_judge_change_is_shown_again(self):
+        self.turn_with_task("fai x in formato gg/mm", "Fatto x.")
+        self.hook("user_prompt_submit", prompt="deve essere aaaa-mm")  # keywords: correction
+        stop = self.hook("stop", last_assistant_message="Ok.", stop_hook_active=False)
+        self.assertIn("✗ lost", stop["reason"])
+        with mock.patch.object(judge, "backend", return_value="api"), \
+             mock.patch.object(judge, "ask", return_value=("new_request", "Changed own requirement.")):
+            self.hook("judge_reply", prompt="deve essere aaaa-mm")
+        self.hook("user_prompt_submit", prompt="/delfi:status")
+        stop = self.hook("stop", last_assistant_message="(status)", stop_hook_active=False)
+        self.assertIn("void", stop["reason"])                          # the corrected verdict, once
+
+    def test_profile_full_shows_what_the_agent_receives(self):
+        self.hook("session_start", source="startup")
+        code, out = self.cli("profile", "--full")
+        self.assertIn("Exactly what the agent receives", out)
+        self.assertIn("bet task <p>", out)
+        self.assertIn("baseline", out)
+        code, out = self.cli("profile")
+        self.assertIn("not enough data yet", out)
+        self.assertIn("does NOT receive this profile", out)
+
     def test_real_correction_stays_lost(self):
         self.turn_with_task("Stampa la data in formato gg/mm/aaaa", "Fatto: stampa 2026-12-14.")
         with mock.patch.object(judge, "backend", return_value="api"), \

@@ -80,8 +80,9 @@ For people:
 | Command | What it does |
 |---|---|
 | `/delfi:report` | Calibration report for this project |
-| `/delfi:profile` | What delfi has learned about Claude here |
+| `/delfi:profile [--full]` | What delfi has learned about Claude here. `--full` shows exactly what Claude receives at session start |
 | `/delfi:status` | Whether delfi is on, its phase, and bet counts |
+| `/delfi:bets [id]` | List bets, or one in detail with the request, the reply and the judge's reason. `--disagree` shows where the judge overruled the keywords, and `--sample 20` gives a random audit sample |
 | `/delfi:void [id]` | Void a bet that was judged wrongly (default: the last one) |
 | `/delfi:off`, `/delfi:on` | Switch delfi off or on for this project |
 

@@ -132,14 +132,113 @@ def cmd_report(args) -> int:
     return 0
 
 
+def _when(ts: float | None) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "-"
+
+
+def _verdict(r) -> str:
+    """Final label, plus the keyword label when the judge disagreed with it."""
+    label = r["label"] or ""
+    h = r["heuristic_label"]
+    if r["resolver"] == "judge" and h and h != label:
+        return f"{label} (keywords: {h})"
+    return label
+
+
+def _bet_detail(r) -> str:
+    lines = [
+        f"#{r['id']}  {r['kind']}  {r['category']}  {_when(r['created_at'])}",
+        f"  claim      {r['claim']}",
+        f"  stated     {r['p']:.0%}",
+        f"  status     {r['status']}" + (f"  (outcome {r['outcome']})" if r["outcome"] is not None else ""),
+        f"  settled by {r['resolver'] or '-'}  {_when(r['resolved_at'])}",
+        f"  verdict    {_verdict(r) or '-'}",
+    ]
+    if r["judge_reason"]:
+        lines.append(f"  judge      {r['judge_reason']}")
+    if r["signature"]:
+        lines.append(f"  command    {r['signature']}")
+    if r["deferred"]:
+        lines.append("  deferred   verified elsewhere, settled by the user")
+    if r["sampled"]:
+        lines.append("  sampled    chosen at random by delfi")
+    if r["survival_rate"] is not None:
+        lines.append(f"  survival   {r['survival_rate']:.0%} of the lines still intact ({_when(r['survival_at'])})")
+    for title, key in (("request", "request"), ("delivered", "delivered"), ("user reply", "reply_excerpt")):
+        if r[key]:
+            text = " ".join(str(r[key]).split())
+            lines.append(f"  {title:<10} {text[:300]}{'...' if len(text) > 300 else ''}")
+    return "\n".join(lines)
+
+
+def cmd_bets(args) -> int:
+    with db.connect() as conn:
+        if args.id is not None:
+            r = db.get_bet(conn, args.id)
+            if r is None:
+                _out(f"delfi: bet #{args.id} not found.")
+                return 1
+            _out(_bet_detail(r))
+            return 0
+        q, params = "SELECT * FROM bets WHERE 1=1", []
+        if not args.all:
+            q += " AND project=?"
+            params.append(_project(conn))
+        if args.kind:
+            q += " AND kind=?"
+            params.append(args.kind)
+        if args.status:
+            q += " AND status=?"
+            params.append(args.status)
+        if args.judged:
+            q += " AND resolver='judge'"
+        if args.disagree:
+            q += " AND resolver='judge' AND heuristic_label IS NOT NULL AND heuristic_label != label"
+        if args.sample:
+            q += " ORDER BY RANDOM() LIMIT ?"
+            params.append(args.sample)
+        else:
+            q += " ORDER BY id DESC LIMIT ?"
+            params.append(args.limit)
+        rows = conn.execute(q, params).fetchall()
+    if not rows:
+        _out("delfi: no bets match.")
+        return 0
+    if args.sample or args.detail:
+        _out("\n\n".join(_bet_detail(r) for r in rows))
+        return 0
+    _out(f"{'id':>5}  {'date':<16}  {'kind':<8}  {'category':<20}  {'p':>4}  {'status':<8}  {'verdict':<34}  claim")
+    for r in rows:
+        claim = " ".join(r["claim"].split())
+        _out(f"{r['id']:>5}  {_when(r['created_at']):<16}  {r['kind']:<8}  {r['category'][:20]:<20}  "
+             f"{r['p']:>4.0%}  {r['status']:<8}  {_verdict(r)[:34]:<34}  {claim[:50]}")
+    _out("\nDetails: delfi bets <id>    Judge disagreements: delfi bets --disagree    "
+         "Audit sample: delfi bets --sample 20")
+    return 0
+
+
 def cmd_profile(args) -> int:
     cfg = config.load()
     with db.connect() as conn:
         rows = _rows(conn, False)
+        if args.full:
+            session = _session_for_cwd(conn)
+            project = session["project"] if session else project_of(os.getcwd())
+            _out("Exactly what the agent receives at the start of a session in this project:")
+            _out("-" * 72)
+            _out(hooks.session_context(conn, cfg, project, None))
+            _out("-" * 72)
+            if cfg.get("phase") != "feedback":
+                _out("Phase is 'baseline': no calibration profile is included, on purpose.")
+            return 0
     text = scoring.profile(rows, cfg["survival_threshold"])
-    _out(text or f"delfi: not enough data yet (need {scoring.MIN_N_PROFILE} settled bets per category).")
+    _out(text or f"delfi: not enough data yet (need {scoring.MIN_N_PROFILE} settled bets per category "
+                 "before delfi says anything about it).")
     if cfg.get("phase") != "feedback":
-        _out("(phase is 'baseline': this profile is NOT shown to the agent. Switch with: delfi phase feedback)")
+        _out("\nPhase is 'baseline': the agent does NOT receive this profile yet. That is deliberate: first we "
+             "measure its natural calibration, then `delfi phase feedback` turns the profile on.")
+    else:
+        _out("\nPhase is 'feedback': the agent receives this profile at the start of every session.")
     return 0
 
 
@@ -303,12 +402,26 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--by", choices=["kind", "category", "model", "phase"], help="group the report")
     r.set_defaults(func=cmd_report)
 
+    bl = sub.add_parser("bets", help="list bets, or show one in detail")
+    bl.add_argument("id", type=int, nargs="?", help="show this bet in detail")
+    bl.add_argument("--all", action="store_true", help="all projects")
+    bl.add_argument("--limit", type=int, default=20)
+    bl.add_argument("--kind", choices=["task", "command", "behavior"])
+    bl.add_argument("--status", choices=["open", "armed", "bound", "awaiting", "won", "lost", "void", "expired"])
+    bl.add_argument("--judged", action="store_true", help="only verdicts given by the judge")
+    bl.add_argument("--disagree", action="store_true", help="only verdicts where the judge overruled the keywords")
+    bl.add_argument("--sample", type=int, metavar="N", help="N random bets in detail, for a manual audit")
+    bl.add_argument("--detail", action="store_true", help="show every listed bet in detail")
+    bl.set_defaults(func=cmd_bets)
+
     rj = sub.add_parser("rejudge", help="re-run the independent judge on verdicts from user replies")
     rj.add_argument("--all", action="store_true", help="all projects")
     rj.add_argument("--force", action="store_true", help="also re-judge verdicts already judged")
     rj.set_defaults(func=cmd_rejudge)
 
-    sub.add_parser("profile", help="what the agent would be told about itself").set_defaults(func=cmd_profile)
+    pr = sub.add_parser("profile", help="what the agent would be told about itself")
+    pr.add_argument("--full", action="store_true", help="everything the agent receives at session start")
+    pr.set_defaults(func=cmd_profile)
     sub.add_parser("status", help="state of delfi for this project").set_defaults(func=cmd_status)
     sub.add_parser("on", help="enable delfi for this project").set_defaults(func=cmd_onoff)
     sub.add_parser("off", help="disable delfi for this project").set_defaults(func=cmd_onoff)

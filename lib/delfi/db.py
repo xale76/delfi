@@ -72,6 +72,7 @@ MIGRATIONS = {
         "delivered": "TEXT",        # what the agent said it delivered (local only)
         "heuristic_label": "TEXT",  # keyword verdict kept for auditing the judge
         "judge_reason": "TEXT",     # the judge's one-sentence reason
+        "shown": "INTEGER",         # 1 once a verdict from a reply has been shown in a summary
     },
 }
 

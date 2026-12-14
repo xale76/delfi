@@ -150,11 +150,13 @@ def ask(prompt: str) -> tuple[str, str] | None:
 
 def apply(conn, bet, label: str, reason: str) -> None:
     status, outcome = LABEL_TO_OUTCOME[label]
+    # If the judge changes the verdict, show the new one in the next summary.
     conn.execute(
         """UPDATE bets SET status=?, outcome=?, label=?, judge_reason=?, resolver='judge',
-                          heuristic_label=COALESCE(heuristic_label, label)
+                          heuristic_label=COALESCE(heuristic_label, label),
+                          shown=CASE WHEN status != ? THEN 0 ELSE shown END
            WHERE id=?""",
-        (status, outcome, label, reason, bet["id"]),
+        (status, outcome, label, reason, status, bet["id"]),
     )
 
 
