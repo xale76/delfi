@@ -28,7 +28,9 @@ def norm_path(path: str | os.PathLike | None) -> str:
     # Git Bash style /c/Users/... -> C:/Users/...
     if os.name == "nt" and len(p) > 2 and p[0] == "/" and p[2] == "/" and p[1].isalpha():
         p = p[1].upper() + ":" + p[2:]
-    p = os.path.normpath(os.path.abspath(os.path.expanduser(p)))
+    # realpath, not abspath: on macOS /var is a symlink to /private/var and the
+    # shell's cwd and CLAUDE_PROJECT_DIR may name the same folder differently.
+    p = os.path.normpath(os.path.realpath(os.path.expanduser(p)))
     p = p.replace("\\", "/")
     if os.name == "nt" or sys.platform == "darwin":
         p = p.lower()

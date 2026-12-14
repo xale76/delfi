@@ -293,6 +293,40 @@ class EndToEndTests(Sandbox):
         self.assertIn("1 bets from 2 files", out)
 
 
+class SymlinkedProjectTests(Sandbox):
+    """macOS: CLAUDE_PROJECT_DIR=/var/... while the shell's cwd is /private/var/...
+
+    The hooks and the agent's shell must agree that they are in the same project.
+    """
+
+    def setUp(self):
+        super().setUp()
+        link = self.tmp / "link-to-portal"
+        try:
+            os.symlink(self.project, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        os.environ["CLAUDE_PROJECT_DIR"] = str(link)
+        self.link = link
+
+    def hook(self, name, **payload):
+        payload.setdefault("cwd", str(self.link))
+        return super().hook(name, **payload)
+
+    def cli(self, *argv):
+        code, out = super().cli(*argv)
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.link)
+        return code, out
+
+    def test_bet_from_real_path_is_seen_by_hooks_on_link(self):
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="do it")
+        edit = {"file_path": str(self.link / "a.py"), "content": "print('hello world')\n"}
+        self.assertTrue(self.denied(self.hook("pre_tool_use", tool_name="Write", tool_input=edit, tool_use_id="1")))
+        self.cli("bet", "task", "0.7", "hello")
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Write", tool_input=edit, tool_use_id="2"))
+
+
 class PathTests(unittest.TestCase):
     def test_norm_path_is_stable(self):
         self.assertEqual(norm_path("/tmp/x/../y/"), norm_path("/tmp/y"))
