@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from delfi import classify, cli, db, hooks, scoring, signatures, survival  # noqa: E402
+from delfi import classify, cli, db, hooks, judge, scoring, signatures, survival  # noqa: E402
 from delfi.util import norm_path, parse_probability  # noqa: E402
 
 
@@ -315,6 +315,121 @@ class EndToEndTests(Sandbox):
         self.assertTrue(rec["repo"].startswith("r-"))
         code, out = self.cli("merge", str(out_file), str(out_file))
         self.assertIn("1 bets from 2 files", out)
+
+
+class JudgeTests(Sandbox):
+    def turn_with_task(self, request, delivered, p="0.9"):
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt=request)
+        self.cli("bet", "task", p, "hello.py prints today's date")
+        self.hook("stop", last_assistant_message=delivered + "\n── delfi ──", stop_hook_active=False)
+
+    def test_change_of_mind_is_not_a_correction(self):
+        """The case found in the first real test: the user changed a format they had specified."""
+        request = "Crea hello.py che stampa la data di oggi in formato gg/mm/aaaa e verifica che funzioni."
+        delivered = "Ho creato hello.py: stampa la data nel formato gg/mm/aaaa. Verificato: 14/12/2026."
+        reply = "il formato deve essere aaaa-mm-gg"
+        self.turn_with_task(request, delivered)
+        seen = {}
+
+        def fake_ask(prompt):
+            seen["prompt"] = prompt
+            return ("new_request", "The user changed a format they had specified themselves.")
+
+        with mock.patch.object(judge, "backend", return_value="claude-cli"), \
+             mock.patch.object(judge, "ask", side_effect=fake_ask):
+            ctx = self.hook("user_prompt_submit", prompt=reply)
+            self.assertIn("provisional", ctx["hookSpecificOutput"]["additionalContext"])
+            with db.connect() as conn:
+                bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
+            self.assertEqual((bet["status"], bet["label"]), ("lost", "correction"))  # keywords alone
+            self.hook("judge_reply", prompt=reply)
+
+        for text in (request, delivered, reply):
+            self.assertIn(text, seen["prompt"])
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
+            summary = hooks.summary_text(conn, self.sid, 3)
+        self.assertEqual((bet["status"], bet["outcome"], bet["resolver"]), ("void", None, "judge"))
+        self.assertEqual((bet["label"], bet["heuristic_label"]), ("new_request", "correction"))
+        self.assertIn("changed a format", bet["judge_reason"])
+        self.assertIn("void", summary)
+
+    def test_real_correction_stays_lost(self):
+        self.turn_with_task("Stampa la data in formato gg/mm/aaaa", "Fatto: stampa 2026-12-14.")
+        with mock.patch.object(judge, "backend", return_value="api"), \
+             mock.patch.object(judge, "ask", return_value=("correction", "Format differs from the request.")):
+            self.hook("user_prompt_submit", prompt="avevo chiesto gg/mm/aaaa")
+            self.hook("judge_reply", prompt="avevo chiesto gg/mm/aaaa")
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
+        self.assertEqual((bet["status"], bet["label"]), ("lost", "correction"))
+
+    def test_no_model_keeps_heuristic_and_says_so(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), \
+             mock.patch.object(judge.shutil, "which", return_value=None):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            self.assertEqual(judge.backend(), "heuristic")
+            self.turn_with_task("x", "y")
+            self.hook("user_prompt_submit", prompt="perfetto")
+            self.assertEqual(self.hook("judge_reply", prompt="perfetto"), None)
+            code, out = self.cli("status")
+        self.assertIn("keywords only", out)
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
+        self.assertEqual((bet["status"], bet["resolver"]), ("won", "user-reply"))
+
+    def test_parse_is_robust(self):
+        self.assertEqual(judge.parse('```json\n{"label": "Accepted", "reason": "ok"}\n```'), ("accepted", "ok"))
+        self.assertIsNone(judge.parse('{"label": "maybe"}'))
+        self.assertIsNone(judge.parse("no json here"))
+
+    @unittest.skipIf(os.name == "nt", "fake CLI is a POSIX script")
+    def test_cli_backend_disables_hooks(self):
+        fake = self.tmp / "claude"
+        log = self.tmp / "claude.log"
+        fake.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" > "{log}"\n'
+            f'echo "DELFI_DISABLED=$DELFI_DISABLED" >> "{log}"\n'
+            'for a in "$@"; do case "$prev" in --settings) cat "$a" >> ' + f'"{log}"' + ';; esac; prev="$a"; done\n'
+            'cat > /dev/null\n'
+            'echo \'{"label": "accepted", "reason": "approved"}\'\n', encoding="utf-8")
+        fake.chmod(0o755)
+        with mock.patch.dict(os.environ, {"DELFI_CLAUDE": str(fake)}):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            self.assertEqual(judge.backend(), "claude-cli")
+            self.assertEqual(judge.ask("prompt"), ("accepted", "approved"))
+        text = log.read_text()
+        self.assertIn("-p --model haiku --settings", text)
+        self.assertIn("DELFI_DISABLED=1", text)
+        self.assertIn('"disableAllHooks": true', text)
+
+    def test_old_database_is_upgraded(self):
+        import sqlite3
+        from delfi import config as cfgmod
+        path = cfgmod.db_path()
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE sessions (session_id TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT,
+              started_at REAL NOT NULL, last_activity REAL NOT NULL, turn INTEGER NOT NULL DEFAULT 0,
+              edits_in_turn INTEGER NOT NULL DEFAULT 0, stop_blocks INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE bets (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL UNIQUE,
+              created_at REAL NOT NULL, session_id TEXT, project TEXT NOT NULL, turn INTEGER,
+              kind TEXT NOT NULL, category TEXT NOT NULL, claim TEXT NOT NULL, p REAL NOT NULL,
+              sampled INTEGER NOT NULL DEFAULT 0, deferred INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+              tool_use_id TEXT, signature TEXT, resolver TEXT, label TEXT, reply_excerpt TEXT,
+              resolved_at REAL, outcome INTEGER, survival_rate REAL, survival_at REAL, model TEXT, phase TEXT);
+            INSERT INTO bets(uid, created_at, project, kind, category, claim, p, status)
+              VALUES ('old1', 0, '/x', 'task', 'task:dotnet', 'legacy bet', 0.8, 'won');
+        """)
+        conn.commit()
+        conn.close()
+        with db.connect() as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(bets)")}
+            legacy = conn.execute("SELECT claim FROM bets WHERE uid='old1'").fetchone()
+        self.assertTrue({"request", "delivered", "heuristic_label", "judge_reason"} <= cols)
+        self.assertEqual(legacy["claim"], "legacy bet")
 
 
 class SymlinkedProjectTests(Sandbox):

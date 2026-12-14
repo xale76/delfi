@@ -10,7 +10,7 @@ import os
 import sqlite3
 import sys
 
-from . import __version__, config, db, hooks, scoring, survival
+from . import __version__, config, db, hooks, judge, scoring, survival
 from .util import is_within, norm_path, now, parse_probability, project_of
 
 
@@ -160,6 +160,11 @@ def cmd_status(args) -> int:
     else:
         _out("hooks: NOT SEEN in this project yet. Start a new session after installing; if this persists, "
              "the hooks are not running (on Windows they need Git Bash).")
+    jb = judge.backend()
+    _out("judge: " + {"api": "independent model via ANTHROPIC_API_KEY",
+                      "claude-cli": "independent model via the claude CLI (hooks disabled)",
+                      "heuristic": "keywords only (no claude CLI or API key found): verdicts on replies "
+                                   "cannot tell a correction from a change of requirements"}[jb])
     errors = config.log_path()
     if errors.exists() and errors.stat().st_size:
         _out(f"errors: see {errors}")
@@ -189,9 +194,25 @@ def cmd_phase(args) -> int:
     return 0
 
 
+def cmd_rejudge(args) -> int:
+    """Re-run the independent judge on past verdicts that came from the user's replies."""
+    if judge.backend() == "heuristic":
+        _out("delfi: no judge available (install the claude CLI or set ANTHROPIC_API_KEY).")
+        return 1
+    with db.connect() as conn:
+        project = _project(conn)
+        q = "SELECT * FROM bets WHERE resolver IN ('user-reply','judge') AND reply_excerpt IS NOT NULL"
+        rows = conn.execute(q + ("" if args.all else " AND project=?"), () if args.all else (project,)).fetchall()
+        if not args.force:
+            rows = [r for r in rows if r["resolver"] == "user-reply"]
+        n = judge.judge_bets(conn, rows)
+    _out(f"delfi: judged {n} of {len(rows)} verdicts.")
+    return 0
+
+
 # ---------------------------------------------------------- export / merge
 
-EXPORT_FIELDS = ["uid", "kind", "category", "resolver", "label", "p", "status", "outcome",
+EXPORT_FIELDS = ["uid", "kind", "category", "resolver", "label", "heuristic_label", "p", "status", "outcome",
                  "sampled", "deferred", "survival_rate", "model", "phase"]
 
 
@@ -281,6 +302,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--all", action="store_true", help="all projects")
     r.add_argument("--by", choices=["kind", "category", "model", "phase"], help="group the report")
     r.set_defaults(func=cmd_report)
+
+    rj = sub.add_parser("rejudge", help="re-run the independent judge on verdicts from user replies")
+    rj.add_argument("--all", action="store_true", help="all projects")
+    rj.add_argument("--force", action="store_true", help="also re-judge verdicts already judged")
+    rj.set_defaults(func=cmd_rejudge)
 
     sub.add_parser("profile", help="what the agent would be told about itself").set_defaults(func=cmd_profile)
     sub.add_parser("status", help="state of delfi for this project").set_defaults(func=cmd_status)

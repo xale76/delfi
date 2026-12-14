@@ -13,7 +13,7 @@ import os
 import re
 import sys
 
-from . import classify, config, db, scoring, signatures, survival
+from . import classify, config, db, judge, scoring, signatures, survival
 from .util import is_within, log_error, now, project_of
 
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
@@ -127,7 +127,7 @@ def summary_text(conn, session_id: str, turn: int) -> str:
     rows = db.turn_bets(conn, session_id, turn)
     rows += conn.execute(
         "SELECT * FROM bets WHERE session_id=? AND turn<? AND resolved_at IS NOT NULL AND resolved_at >= ? "
-        "AND resolver='user-reply' ORDER BY id",
+        "AND resolver IN ('user-reply','judge') ORDER BY id",
         (session_id, turn, now() - 3600),
     ).fetchall()
     if not rows:
@@ -204,12 +204,28 @@ def user_prompt_submit(data: dict) -> dict | None:
             for b in awaiting:
                 db.resolve(conn, b["id"], outcome=outcome, status=status, resolver="user-reply",
                            label=label, excerpt=prompt[:300])
+                conn.execute("UPDATE bets SET heuristic_label=? WHERE id=?", (label, b["id"]))
                 notes.append(f"#{b['id']} {b['kind']} (you said {b['p']:.0%}): {status} [{label}]")
         db.new_turn(conn, data["session_id"])
+        conn.execute("UPDATE sessions SET last_prompt=? WHERE session_id=?", (prompt[:2000], data["session_id"]))
     if notes:
+        extra = ("An independent judge will review these verdicts in the background, with the original request."
+                 if judge.backend() != "heuristic" else
+                 "If a verdict is clearly wrong, the user can fix it with /delfi:void.")
         return _context("UserPromptSubmit",
-                        "delfi settled the previous bets from the user's reply:\n" + "\n".join(notes) +
-                        "\nIf a label is clearly wrong, tell the user they can fix it with /delfi:void.")
+                        "delfi settled the previous bets from the user's reply (provisional):\n" +
+                        "\n".join(notes) + "\n" + extra)
+    return None
+
+
+def judge_reply(data: dict) -> dict | None:
+    """Background hook: re-judge the verdicts of this reply with the full context."""
+    prompt = data.get("prompt") or ""
+    if not prompt.strip() or prompt.strip().startswith("/"):
+        return None
+    if _disabled(_cfg(), project_of(data.get("cwd"))):
+        return None
+    judge.run_for_prompt(data["session_id"], prompt)
     return None
 
 
@@ -326,6 +342,10 @@ def stop(data: dict) -> dict | None:
         session = db.touch_session(conn, data["session_id"], project)
         sid, turn = session["session_id"], session["turn"]
         can_block = session["stop_blocks"] < cfg["max_stop_blocks"]
+        msg = data.get("last_assistant_message") or ""
+        if msg:
+            # What the agent says it delivered: context for the judge (local only, never exported).
+            conn.execute("UPDATE bets SET delivered=? WHERE session_id=? AND turn=?", (msg[:2000], sid, turn))
         bets = db.turn_bets(conn, sid, turn)
 
         # A behaviour bet whose check never ran cannot be scored.
@@ -358,7 +378,6 @@ def stop(data: dict) -> dict | None:
 
         if cfg.get("summary", "message") == "message" and can_block:
             text = summary_text(conn, sid, turn)
-            msg = data.get("last_assistant_message") or ""
             if text and not SUMMARY_MARKER.search(msg):
                 conn.execute("UPDATE sessions SET stop_blocks=stop_blocks+1 WHERE session_id=?", (sid,))
                 return {"decision": "block", "reason": (
@@ -374,6 +393,7 @@ HANDLERS = {
     "post-tool-use": post_tool_use,
     "post-tool-use-failure": post_tool_use_failure,
     "stop": stop,
+    "judge": judge_reply,
 }
 
 
@@ -382,7 +402,7 @@ def run(event: str) -> int:
     try:
         raw = sys.stdin.buffer.read().decode("utf-8", "replace")
         data = json.loads(raw) if raw.strip() else {}
-        if not data.get("session_id"):
+        if not data.get("session_id") or os.environ.get("DELFI_DISABLED"):
             return 0
         handler = HANDLERS.get(event)
         if handler is None:

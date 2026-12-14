@@ -64,6 +64,17 @@ CREATE TABLE IF NOT EXISTS fingerprints (
 );
 """
 
+# Columns added after 0.1.0. Existing databases are upgraded in place.
+MIGRATIONS = {
+    "sessions": {"last_prompt": "TEXT"},
+    "bets": {
+        "request": "TEXT",          # the user's request that started the turn (local only)
+        "delivered": "TEXT",        # what the agent said it delivered (local only)
+        "heuristic_label": "TEXT",  # keyword verdict kept for auditing the judge
+        "judge_reason": "TEXT",     # the judge's one-sentence reason
+    },
+}
+
 OPEN_STATES = ("open", "armed", "bound", "awaiting")
 FINAL_STATES = ("won", "lost", "void", "expired")
 
@@ -74,11 +85,20 @@ def connect() -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     try:
         yield conn
         conn.commit()
     finally:
         conn.close()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for table, columns in MIGRATIONS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns.items():
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
 # ---------------------------------------------------------------- sessions
@@ -125,14 +145,15 @@ def add_bet(conn, *, session: sqlite3.Row | None, project: str, kind: str, categ
             phase: str = "baseline") -> sqlite3.Row:
     cur = conn.execute(
         """INSERT INTO bets(uid, created_at, session_id, project, turn, kind, category, claim, p,
-                            sampled, deferred, status, model, phase)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            sampled, deferred, status, model, phase, request)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             uuid.uuid4().hex[:12], now(),
             session["session_id"] if session else None, project,
             session["turn"] if session else None,
             kind, category, claim.strip()[:300], p, int(sampled), int(deferred), status,
             session["model"] if session else None, phase,
+            (session["last_prompt"] if session else None),
         ),
     )
     return conn.execute("SELECT * FROM bets WHERE id=?", (cur.lastrowid,)).fetchone()

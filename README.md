@@ -37,7 +37,7 @@ the uncomfortable bets. Claude only states the probability.
 
 | Bet | When it is required | How it is settled |
 |---|---|---|
-| **task** | Before the first file edit for a request | Your next message, classified as *accepted* (won), *correction* (lost), or *new request* (void) |
+| **task** | Before the first file edit for a request | Your next message, judged against your original request as *accepted* (won), *correction* (lost), or *new request / change of requirements* (void) |
 | **command** | Before build, test, migration, deploy and lint commands, plus a random sample of other commands | The command's exit code |
 | **behavior** | Before Claude says "done" after changing files | A check that must exit non-zero if the claim is false, ideally comparing two independent paths. Or `--deferred`, which waits for your verdict when the behaviour can only be verified elsewhere, such as on a server |
 
@@ -121,9 +121,13 @@ repository hash and the ISO week.
 
 These are known, and listed so you can judge the data:
 
-- **The reply classifier is a heuristic.** It is a transparent English/Italian keyword
-  classifier. Every label is stored and auditable, and wrong ones can be voided. Unclear
-  replies are voided rather than guessed.
+- **Replies are judged in two steps.** A keyword classifier gives an instant, provisional
+  verdict. Then an independent judge reviews it in the background with the original request,
+  what the agent said it delivered and your reply. The judge is a separate model call with
+  every hook disabled, so the agent never judges its own bet. Keywords alone can't tell
+  *"you did it wrong"* from *"I changed my mind"*, and the judge can. It needs the `claude`
+  CLI or an `ANTHROPIC_API_KEY`. Without either, the keyword verdict stands and `/delfi:status`
+  says so. Both labels are stored, so the keyword classifier's error rate can be measured.
 - **The probability shows in the tool call line.** The summary hides the task probability, but
   `delfi bet task 0.75 ...` is visible if you expand the tool call. For the cleanest judgment
   data, don't look.
@@ -136,7 +140,6 @@ These are known, and listed so you can judge the data:
 
 ## Roadmap
 
-- Optional LLM re-classification of replies, run in batch and never inside your session
 - Adapters for other agents whose hooks allow enforcement
 - A public, opt-in dataset of calibration in the wild
 
