@@ -104,8 +104,89 @@ def segment_signature(segment: str) -> str:
     return " ".join(parts)
 
 
+def masking_operators(command: str) -> list[str]:
+    """Top-level `;`, `|` and `||` (outside quotes): with them the exit code is not the bet command's own.
+
+    `&&` is fine: the chain fails as soon as any step fails.
+    """
+    ops, quote, i = [], None, 0
+    while i < len(command):
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif command.startswith("&&", i):
+            i += 2
+            continue
+        elif command.startswith("||", i):
+            ops.append("||")
+            i += 2
+            continue
+        elif ch == ";" or ch == "|":
+            ops.append(ch)
+        i += 1
+    return ops
+
+
+def _split_top(command: str) -> list[str]:
+    """Split on &&, ||, ;, | outside quotes (a quoted `cd a && b` stays one piece)."""
+    parts, buf, quote, i = [], [], None, 0
+    while i < len(command):
+        ch = command[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        elif command.startswith(("&&", "||"), i):
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        elif ch in ";|":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
+
+
+_WRAPPER_FLAGS = {
+    "cmd": ("/c", "/k"),
+    "powershell": ("-command", "-c"),
+    "pwsh": ("-command", "-c"),
+    "bash": ("-c", "-lc"),
+    "sh": ("-c", "-lc"),
+    "zsh": ("-c", "-lc"),
+}
+
+
+def _unwrap(segment: str, depth: int = 0) -> list[str]:
+    """`cmd /c "msbuild x.sln"`, `powershell -Command "..."`, `bash -c "..."` -> the inner command's segments."""
+    toks = _tokens(segment)
+    if depth >= 3 or not toks:
+        return [segment]
+    flags = _WRAPPER_FLAGS.get(_exe_name(toks[0]))
+    if not flags:
+        return [segment]
+    for i, t in enumerate(toks[1:], start=1):
+        if t.lower() in flags and i + 1 < len(toks):
+            inner = " ".join(toks[i + 1:])
+            return [s for part in _split_top(inner) for s in _unwrap(part, depth + 1)]
+    return [segment]
+
+
 def segments(command: str) -> list[str]:
-    return [s for s in _SEGMENT_SPLIT.split(command.strip()) if s]
+    out = []
+    for s in _split_top(command.strip()):
+        out.extend(_unwrap(s))
+    return out
 
 
 def classify_command(command: str) -> dict:

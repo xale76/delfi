@@ -66,13 +66,17 @@ CREATE TABLE IF NOT EXISTS fingerprints (
 
 # Columns added after 0.1.0. Existing databases are upgraded in place.
 MIGRATIONS = {
-    "sessions": {"last_prompt": "TEXT"},
+    "sessions": {"last_prompt": "TEXT", "transcript_path": "TEXT"},
     "bets": {
         "request": "TEXT",          # the user's request that started the turn (local only)
         "delivered": "TEXT",        # what the agent said it delivered (local only)
         "heuristic_label": "TEXT",  # keyword verdict kept for auditing the judge
         "judge_reason": "TEXT",     # the judge's one-sentence reason
         "shown": "INTEGER",         # 1 once a verdict from a reply has been shown in a summary
+        "pending_reply": "INTEGER", # 1 while the judge checks whether the latest message settles it
+        "ambiguous_reply": "TEXT",  # a message that may be a verdict on this or another bet
+        "clarify_asked": "INTEGER", # 1 once the user has been asked which work it referred to
+        "judge_log": "TEXT",        # every judge decision on this bet, settling or not (local only)
     },
 }
 

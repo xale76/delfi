@@ -49,6 +49,10 @@ def log_path() -> Path:
     return home() / "errors.log"
 
 
+def judge_log_path() -> Path:
+    return home() / "judge.log"
+
+
 def _config_file() -> Path:
     return home() / "config.json"
 

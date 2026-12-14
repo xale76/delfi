@@ -42,6 +42,12 @@ class SignatureTests(unittest.TestCase):
         self.check("flutter analyze", "flutter analyze", "lint", "flutter")
         self.check("cd app && npm run build", "npm run build", "build", "node")
 
+    def test_wrapped_commands(self):
+        self.check('cmd /c "msbuild Visitami.Layers.sln /t:Rebuild"', "msbuild", "build", "dotnet")
+        self.check("powershell -NoProfile -Command \"& 'C:\\VS\\MSBuild.exe' X.sln\"", "msbuild", "build", "dotnet")
+        self.check('bash -lc "cd app && flutter test"', "flutter test", "test", "flutter")
+        self.assertTrue(signatures.classify_command('echo "a && dotnet build"')["read_only"])
+
     def test_read_only_and_ordinary(self):
         info = signatures.classify_command("git status && ls -la")
         self.assertTrue(info["read_only"])
@@ -118,8 +124,11 @@ class Sandbox(unittest.TestCase):
         os.chdir(self.project)
         self.sid = "sess-1"
         self.n = 0
+        self.no_model = mock.patch.object(judge, "backend", return_value="heuristic")
+        self.no_model.start()
 
     def tearDown(self):
+        mock.patch.stopall()
         os.chdir(self.old_cwd)
         self.env.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -241,11 +250,12 @@ class EndToEndTests(Sandbox):
         f.write_text(body.replace("\n", "\r\n"), encoding="utf-8")  # Windows line endings must not matter
         self.cli("bet", "behavior", "0.7", "dates parse on the server", "--deferred")
         self.hook("stop", last_assistant_message="── delfi ──", stop_hook_active=False)
-        ctx = self.hook("user_prompt_submit", prompt="ora aggiungi anche l'export in excel")
-        self.assertIn("void [new_request]", ctx["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.hook("user_prompt_submit", prompt="ora aggiungi anche l'export in excel"))
 
         with db.connect() as conn:
             task = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
+            deferred = conn.execute("SELECT * FROM bets WHERE kind='behavior'").fetchone()
+            self.assertEqual((task["status"], deferred["status"]), ("awaiting", "awaiting"))
             self.assertEqual(task["category"], "task:php")
             self.assertAlmostEqual(survival.survival_rate(conn, task["id"]), 1.0)
             f.write_text("function parseDate($s) {\n    return null;\n}\n", encoding="utf-8")
@@ -288,6 +298,57 @@ class EndToEndTests(Sandbox):
         code, out = self.cli("status")
         self.assertIn("hooks: active", out)
 
+    def test_chained_build_cannot_hide_its_exit_code(self):
+        """Real command from the second test: the exit code was grep's, not MSBuild's."""
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="rebuild")
+        real = ('cd /c/developer/visitami/transform/gen && "/c/Program Files (x86)/Microsoft Visual Studio/2022/'
+                'BuildTools/MSBuild/Current/Bin/MSBuild.exe" Visitami.Layers.sln -t:Rebuild -p:Configuration=Debug '
+                '-m -nologo -v:m > "C:/tmp/build.log" 2>&1; echo "exit $?"; grep -c "error BC" "C:/tmp/build.log"')
+        self.cli("bet", "command", "0.95", "Rebuild con 0 error BC")
+        out = self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": real}, tool_use_id="c1")
+        self.assertTrue(self.denied(out))
+        self.assertIn("on its own, without `;`", out["hookSpecificOutput"]["permissionDecisionReason"])
+        alone = real.split(";")[0]                       # cd ... && MSBuild ... > log 2>&1
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": alone},
+                                    tool_use_id="c2"))
+        self.hook("post_tool_use", tool_name="Bash", tool_input={"command": alone}, tool_use_id="c2",
+                  tool_response={"stdout": "", "stderr": "", "interrupted": False})
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets WHERE kind='command'").fetchone()
+        self.assertEqual((bet["status"], bet["category"]), ("won", "build:dotnet"))
+        # Pipes after a test command and `; echo $?` after a behaviour check are refused too.
+        self.cli("bet", "command", "0.8", "tests pass")
+        self.assertTrue(self.denied(self.hook("pre_tool_use", tool_name="Bash",
+                                              tool_input={"command": "dotnet test 2>&1 | tail -20"},
+                                              tool_use_id="c3")))
+        self.cli("bet", "behavior", "0.8", "the check passes")
+        self.assertTrue(self.denied(self.hook("pre_tool_use", tool_name="Bash",
+                                              tool_input={"command": "python check.py; echo $?"},
+                                              tool_use_id="c4")))
+        self.assertEqual(signatures.masking_operators('echo "a; b | c" && dotnet build'), [])
+
+    def test_transcript_settles_a_bet_whose_event_was_lost(self):
+        log = self.tmp / "transcript.jsonl"
+        log.write_text("", encoding="utf-8")
+        self.hook("session_start", source="startup", transcript_path=str(log))
+        self.hook("user_prompt_submit", prompt="rebuild", transcript_path=str(log))
+        self.cli("bet", "command", "0.9", "solution builds")
+        self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "msbuild X.sln"}, tool_use_id="toolu_A",
+                  transcript_path=str(log))
+        # No PostToolUse / PostToolUseFailure arrives. The transcript is not written yet either.
+        self.hook("stop", last_assistant_message="── delfi ──", stop_hook_active=False, transcript_path=str(log))
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM bets").fetchone()["status"], "bound")
+        # Later the transcript holds the result: an error.
+        line = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_A", "is_error": True, "content": "Exit code 1"}]}}
+        log.write_text(json.dumps(line) + "\n", encoding="utf-8")
+        self.hook("user_prompt_submit", prompt="next", transcript_path=str(log))
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets").fetchone()
+        self.assertEqual((bet["status"], bet["label"]), ("lost", "failed (transcript)"))
+
     def test_disabled_project_is_silent(self):
         self.hook("session_start", source="startup")
         self.cli("off")
@@ -324,44 +385,137 @@ class JudgeTests(Sandbox):
         self.cli("bet", "task", p, "hello.py prints today's date")
         self.hook("stop", last_assistant_message=delivered + "\n── delfi ──", stop_hook_active=False)
 
+    def use_model(self, decide):
+        """Judge available; `decide(prompt)` plays the model."""
+        self.no_model.stop()
+        mock.patch.object(judge, "backend", return_value="claude-cli").start()
+        mock.patch.object(judge, "ask", side_effect=decide).start()
+
+    def bet_of(self, claim_part):
+        with db.connect() as conn:
+            return conn.execute("SELECT * FROM bets WHERE claim LIKE ?", (f"%{claim_part}%",)).fetchone()
+
+    def work(self, request, claim, delivered, p="0.8"):
+        self.hook("user_prompt_submit", prompt=request)
+        self.cli("bet", "task", p, claim)
+        self.hook("stop", last_assistant_message=delivered + "\n── delfi ──", stop_hook_active=False)
+
     def test_change_of_mind_is_not_a_correction(self):
-        """The case found in the first real test: the user changed a format they had specified."""
+        """First real test: the user changed a format they had specified themselves."""
         request = "Crea hello.py che stampa la data di oggi in formato gg/mm/aaaa e verifica che funzioni."
         delivered = "Ho creato hello.py: stampa la data nel formato gg/mm/aaaa. Verificato: 14/12/2026."
         reply = "il formato deve essere aaaa-mm-gg"
-        self.turn_with_task(request, delivered)
         seen = {}
 
-        def fake_ask(prompt):
+        def decide(prompt):
             seen["prompt"] = prompt
             return ("new_request", "The user changed a format they had specified themselves.")
 
-        with mock.patch.object(judge, "backend", return_value="claude-cli"), \
-             mock.patch.object(judge, "ask", side_effect=fake_ask):
-            ctx = self.hook("user_prompt_submit", prompt=reply)
-            self.assertIn("provisional", ctx["hookSpecificOutput"]["additionalContext"])
-            with db.connect() as conn:
-                bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
-            self.assertEqual((bet["status"], bet["label"]), ("lost", "correction"))  # keywords alone
-            self.hook("judge_reply", prompt=reply)
-
+        self.hook("session_start", source="startup")
+        self.use_model(decide)
+        self.work(request, "hello.py prints today's date", delivered)
+        ctx = self.hook("user_prompt_submit", prompt=reply)
+        self.assertIn("independent judge", ctx["hookSpecificOutput"]["additionalContext"])
+        bet = self.bet_of("hello.py")
+        self.assertEqual((bet["status"], bet["pending_reply"], bet["heuristic_label"]), ("awaiting", 1, "correction"))
+        self.hook("judge_reply", prompt=reply)
         for text in (request, delivered, reply):
             self.assertIn(text, seen["prompt"])
-        with db.connect() as conn:
-            bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
-            summary = hooks.summary_text(conn, self.sid, 3)
+        bet = self.bet_of("hello.py")
         self.assertEqual((bet["status"], bet["outcome"], bet["resolver"]), ("void", None, "judge"))
         self.assertEqual((bet["label"], bet["heuristic_label"]), ("new_request", "correction"))
-        self.assertIn("changed a format", bet["judge_reason"])
-        self.assertIn("void", summary)
+
+    def test_interleaved_work_verified_later(self):
+        """Second real test: A, then B, then "A is ok" after testing A on the server; B still untested."""
+        def decide(prompt):
+            judged = prompt.split("THE PIECE OF WORK BEING JUDGED", 1)[1].split("OTHER PIECES", 1)[0]
+            message = prompt.rsplit("THE USER'S MESSAGE:", 1)[1]
+            about_a = "mittente" in message
+            is_a = "Da/SMTP" in judged
+            if "log delle email senza oggetto" in message:      # starting B is no verdict on A
+                return ("unrelated", "Asks for different work.")
+            if about_a and is_a:
+                return ("accepted", "The user says the sender row works.")
+            return ("unrelated", "The message is about another piece of work.")
+
+        self.hook("session_start", source="startup")
+        self.use_model(decide)
+        self.work("Aggiungi la riga Da/SMTP nel dettaglio email di stato invii", "riga Da/SMTP nel dettaglio",
+                  "Ho aggiunto la riga Da/SMTP. Zip 1105 pronto per il server.")
+        b_request = "Ora scrivi il log delle email senza oggetto in devDebug"
+        self.hook("user_prompt_submit", prompt=b_request)
+        self.hook("judge_reply", prompt=b_request)
+        self.assertEqual(self.bet_of("Da/SMTP")["status"], "awaiting")      # A not voided by B's request
+        self.cli("bet", "task", "0.8", "log email senza oggetto")
+        self.cli("bet", "behavior", "0.85", "sul server il log viene scritto", "--deferred")
+        self.hook("stop", last_assistant_message="Fatto, zip 1114.\n── delfi ──", stop_hook_active=False)
+
+        verdict = "allora, modifica dell'email di dettaglio che mostra pure mittente etc è ok"
+        self.hook("user_prompt_submit", prompt=verdict)
+        self.hook("judge_reply", prompt=verdict)
+        self.assertEqual(self.bet_of("Da/SMTP")["status"], "won")
+        self.assertEqual(self.bet_of("log email senza oggetto")["status"], "awaiting")   # B: not yet tested
+        self.assertEqual(self.bet_of("sul server il log")["status"], "awaiting")
+        stop = self.hook("stop", last_assistant_message="Segnato come applicato.", stop_hook_active=False)
+        self.assertIn("riga Da/SMTP nel dettaglio  (80%) ✓ won", stop["reason"])
+
+    def test_verdict_appears_in_the_same_reply(self):
+        """Third real test: "ok a posto" was judged after the reply had already ended."""
+        import threading
+        import time as _time
+        self.hook("session_start", source="startup")
+        self.use_model(lambda prompt: ("accepted", "The user says it is fine."))
+        self.work("sposta il controllo oggetto vuoto", "controllo oggetto vuoto", "Fatto, zip 1131.")
+        self.hook("user_prompt_submit", prompt="ok a posto")
+        late = threading.Thread(target=lambda: (_time.sleep(1.0), self.hook("judge_reply", prompt="ok a posto")))
+        late.start()
+        started = _time.time()
+        stop = self.hook("stop", last_assistant_message="Segnato lo zip 1131 come applicato.",
+                         stop_hook_active=False)
+        late.join()
+        self.assertLess(_time.time() - started, 10)
+        self.assertIn("controllo oggetto vuoto  (80%) ✓ won", stop["reason"])
+
+    def test_ambiguous_message_asks_which_work(self):
+        def decide(prompt):
+            message = prompt.rsplit("THE USER'S MESSAGE:", 1)[1]
+            judged = prompt.split("THE PIECE OF WORK BEING JUDGED", 1)[1].split("OTHER PIECES", 1)[0]
+            if message.strip().startswith("<<<ok>>>"):
+                return ("ambiguous", "Two pieces of work are open.")
+            if "il primo" in message and "EARLIER, the user wrote" in prompt:
+                return ("accepted", "Answer to the clarification.") if "filtro data" in judged else \
+                       ("unrelated", "Not this one.")
+            return ("unrelated", "-")
+
+        self.hook("session_start", source="startup")
+        self.use_model(decide)
+        self.work("aggiungi il filtro data", "filtro data", "Fatto il filtro data.")
+        self.hook("user_prompt_submit", prompt="ora l'export excel")
+        self.hook("judge_reply", prompt="ora l'export excel")
+        self.cli("bet", "task", "0.7", "export excel")
+        self.hook("stop", last_assistant_message="Fatto l'export.\n── delfi ──", stop_hook_active=False)
+
+        self.hook("user_prompt_submit", prompt="ok")
+        self.hook("judge_reply", prompt="ok")
+        self.assertEqual(self.bet_of("filtro data")["status"], "awaiting")
+        stop = self.hook("stop", last_assistant_message="Bene.", stop_hook_active=False)
+        self.assertIn('Your message "ok" may be a verdict on', stop["reason"])
+        self.assertIn("Which work did you mean?", stop["reason"])
+        # Asked once only.
+        self.hook("user_prompt_submit", prompt="/delfi:status")
+        self.assertIsNone(self.hook("stop", last_assistant_message="(status)", stop_hook_active=False))
+
+        self.hook("user_prompt_submit", prompt="il primo")
+        self.hook("judge_reply", prompt="il primo")
+        self.assertEqual(self.bet_of("filtro data")["status"], "won")
+        self.assertEqual(self.bet_of("export excel")["status"], "awaiting")
 
     def test_bets_command_shows_verdicts_for_audit(self):
         request = "Crea hello.py che stampa la data in formato gg/mm/aaaa"
         self.turn_with_task(request, "Fatto: stampa 14/12/2026.")
-        with mock.patch.object(judge, "backend", return_value="claude-cli"), \
-             mock.patch.object(judge, "ask", return_value=("new_request", "User changed their own format.")):
-            self.hook("user_prompt_submit", prompt="il formato deve essere aaaa-mm-gg")
-            self.hook("judge_reply", prompt="il formato deve essere aaaa-mm-gg")
+        self.use_model(lambda prompt: ("new_request", "User changed their own format."))
+        self.hook("user_prompt_submit", prompt="il formato deve essere aaaa-mm-gg")
+        self.hook("judge_reply", prompt="il formato deve essere aaaa-mm-gg")
         self.cli("bet", "command", "0.8", "tests pass")
 
         code, out = self.cli("bets")
@@ -398,18 +552,6 @@ class JudgeTests(Sandbox):
         self.hook("user_prompt_submit", prompt="/delfi:bets")         # next turn, no new bets
         self.assertIsNone(self.hook("stop", last_assistant_message="(table)", stop_hook_active=False))
 
-    def test_judge_change_is_shown_again(self):
-        self.turn_with_task("fai x in formato gg/mm", "Fatto x.")
-        self.hook("user_prompt_submit", prompt="deve essere aaaa-mm")  # keywords: correction
-        stop = self.hook("stop", last_assistant_message="Ok.", stop_hook_active=False)
-        self.assertIn("✗ lost", stop["reason"])
-        with mock.patch.object(judge, "backend", return_value="api"), \
-             mock.patch.object(judge, "ask", return_value=("new_request", "Changed own requirement.")):
-            self.hook("judge_reply", prompt="deve essere aaaa-mm")
-        self.hook("user_prompt_submit", prompt="/delfi:status")
-        stop = self.hook("stop", last_assistant_message="(status)", stop_hook_active=False)
-        self.assertIn("void", stop["reason"])                          # the corrected verdict, once
-
     def test_profile_full_shows_what_the_agent_receives(self):
         self.hook("session_start", source="startup")
         code, out = self.cli("profile", "--full")
@@ -422,15 +564,15 @@ class JudgeTests(Sandbox):
 
     def test_real_correction_stays_lost(self):
         self.turn_with_task("Stampa la data in formato gg/mm/aaaa", "Fatto: stampa 2026-12-14.")
-        with mock.patch.object(judge, "backend", return_value="api"), \
-             mock.patch.object(judge, "ask", return_value=("correction", "Format differs from the request.")):
-            self.hook("user_prompt_submit", prompt="avevo chiesto gg/mm/aaaa")
-            self.hook("judge_reply", prompt="avevo chiesto gg/mm/aaaa")
+        self.use_model(lambda prompt: ("correction", "Format differs from the request."))
+        self.hook("user_prompt_submit", prompt="avevo chiesto gg/mm/aaaa")
+        self.hook("judge_reply", prompt="avevo chiesto gg/mm/aaaa")
         with db.connect() as conn:
             bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
         self.assertEqual((bet["status"], bet["label"]), ("lost", "correction"))
 
     def test_no_model_keeps_heuristic_and_says_so(self):
+        self.no_model.stop()
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}), \
              mock.patch.object(judge.shutil, "which", return_value=None):
             os.environ.pop("ANTHROPIC_API_KEY", None)
@@ -444,13 +586,47 @@ class JudgeTests(Sandbox):
             bet = conn.execute("SELECT * FROM bets WHERE kind='task'").fetchone()
         self.assertEqual((bet["status"], bet["resolver"]), ("won", "user-reply"))
 
+    def test_unreadable_answer_is_logged_not_swallowed(self):
+        self.hook("session_start", source="startup")
+        self.no_model.stop()
+        mock.patch.object(judge, "backend", return_value="claude-cli").start()
+        mock.patch.object(judge, "_ask_cli", return_value="Invalid API key · Please run /login").start()
+        self.work("fai x", "x fatto", "Fatto x.")
+        self.hook("user_prompt_submit", prompt="ok a posto")
+        self.hook("judge_reply", prompt="ok a posto")
+        bet = self.bet_of("x fatto")
+        self.assertEqual((bet["status"], bet["pending_reply"]), ("awaiting", 0))
+        self.assertIn("judge gave no verdict", bet["judge_log"])
+        from delfi import config as cfgmod
+        log = cfgmod.judge_log_path().read_text(encoding="utf-8")
+        self.assertIn("NO VERDICT", log)
+        self.assertIn("judge backend=claude-cli", log)
+        code, out = self.cli("bets", str(bet["id"]))
+        self.assertIn("judge log", out)
+
+    @unittest.skipIf(os.name == "nt", "fake CLI is a POSIX script")
+    def test_doctor_shows_raw_output(self):
+        self.no_model.stop()
+        fake = self.tmp / "claude"
+        fake.write_text("#!/bin/sh\ncat > /dev/null\necho 'Please run /login' >&2\nexit 1\n", encoding="utf-8")
+        fake.chmod(0o755)
+        with mock.patch.dict(os.environ, {"DELFI_CLAUDE": str(fake)}):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            code, out = self.cli("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("exit code:   1", out)
+        self.assertIn("Please run /login", out)
+        self.assertIn("PROBLEM", out)
+
     def test_parse_is_robust(self):
         self.assertEqual(judge.parse('```json\n{"label": "Accepted", "reason": "ok"}\n```'), ("accepted", "ok"))
+        self.assertEqual(judge.parse('{"label": "ambiguous", "reason": "two open"}'), ("ambiguous", "two open"))
         self.assertIsNone(judge.parse('{"label": "maybe"}'))
         self.assertIsNone(judge.parse("no json here"))
 
     @unittest.skipIf(os.name == "nt", "fake CLI is a POSIX script")
     def test_cli_backend_disables_hooks(self):
+        self.no_model.stop()
         fake = self.tmp / "claude"
         log = self.tmp / "claude.log"
         fake.write_text(

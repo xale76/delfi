@@ -37,7 +37,7 @@ the uncomfortable bets. Claude only states the probability.
 
 | Bet | When it is required | How it is settled |
 |---|---|---|
-| **task** | Before the first file edit for a request | Your next message, judged against your original request as *accepted* (won), *correction* (lost), or *new request / change of requirements* (void) |
+| **task** | Before the first file edit for a request | Your verdict, whenever you give it: right after, or later after testing on a server, even in another session. An independent judge decides which work each of your messages is about, and asks you when it can't tell |
 | **command** | Before build, test, migration, deploy and lint commands, plus a random sample of other commands | The command's exit code |
 | **behavior** | Before Claude says "done" after changing files | A check that must exit non-zero if the claim is false, ideally comparing two independent paths. Or `--deferred`, which waits for your verdict when the behaviour can only be verified elsewhere, such as on a server |
 
@@ -84,6 +84,7 @@ For people:
 | `/delfi:status` | Whether delfi is on, its phase, and bet counts |
 | `/delfi:bets [id]` | List bets, or one in detail with the request, the reply and the judge's reason. `--disagree` shows where the judge overruled the keywords, and `--sample 20` gives a random audit sample |
 | `/delfi:void [id]` | Void a bet that was judged wrongly (default: the last one) |
+| `/delfi:doctor` | Checks the independent judge end to end on this machine and shows its raw output. Every judge call is also logged to `~/.delfi/judge.log` |
 | `/delfi:off`, `/delfi:on` | Switch delfi off or on for this project |
 
 For the agent: `delfi bet`, `delfi settle`, `delfi summary`. The agent is given the launcher's
@@ -122,13 +123,16 @@ repository hash and the ISO week.
 
 These are known, and listed so you can judge the data:
 
-- **Replies are judged in two steps.** A keyword classifier gives an instant, provisional
-  verdict. Then an independent judge reviews it in the background with the original request,
-  what the agent said it delivered and your reply. The judge is a separate model call with
-  every hook disabled, so the agent never judges its own bet. Keywords alone can't tell
-  *"you did it wrong"* from *"I changed my mind"*, and the judge can. It needs the `claude`
-  CLI or an `ANTHROPIC_API_KEY`. Without either, the keyword verdict stands and `/delfi:status`
-  says so. Both labels are stored, so the keyword classifier's error rate can be measured.
+- **Verdicts come from your messages, judged in context.** Real work isn't sequential. You may ask
+  for A, then B, test A on a server an hour later and say "A is fine". For every bet still
+  awaiting a verdict, an independent judge reads your original request, what the agent said
+  it delivered, the other open work and your message. It then decides: *accepted*, *correction*,
+  *change of requirements* (void), *not about this work* (the bet stays open) or *ambiguous*
+  (delfi asks you which work you meant). The judge is a separate model call with every hook
+  disabled, so the agent never judges its own bet. It needs the `claude` CLI or an
+  `ANTHROPIC_API_KEY`. Without either, keywords judge only the latest delivered work and never
+  close a bet by exclusion. A keyword label is stored next to every verdict, so its error rate
+  can be measured.
 - **The probability shows in the tool call line.** The summary hides the task probability, but
   `delfi bet task 0.75 ...` is visible if you expand the tool call. For the cleanest judgment
   data, don't look.

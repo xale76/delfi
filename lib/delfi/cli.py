@@ -156,6 +156,9 @@ def _bet_detail(r) -> str:
     ]
     if r["judge_reason"]:
         lines.append(f"  judge      {r['judge_reason']}")
+    if r["judge_log"]:
+        lines.append("  judge log")
+        lines.extend(f"    {entry}" for entry in str(r["judge_log"]).splitlines()[-8:])
     if r["signature"]:
         lines.append(f"  command    {r['signature']}")
     if r["deferred"]:
@@ -293,6 +296,35 @@ def cmd_phase(args) -> int:
     return 0
 
 
+def cmd_doctor(args) -> int:
+    """End-to-end check of the judge on a synthetic case, with the raw output."""
+    import time as _t
+    kind = judge.backend()
+    _out(f"judge backend: {kind}")
+    if kind == "heuristic":
+        _out("No model available: install the claude CLI or set ANTHROPIC_API_KEY. Verdicts use keywords only.")
+        return 1
+    fake = {"id": 0, "request": "Make hello.py print today's date as DD/MM/YYYY.",
+            "delivered": "Created hello.py; it prints 14/12/2026.", "claim": "hello.py prints the date",
+            "ambiguous_reply": None}
+    raw: dict = {}
+    started = _t.time()
+    verdict = judge.ask(judge.build_prompt(fake, "perfect, it works"), raw)
+    elapsed = _t.time() - started
+    _out(f"executable:  {raw.get('exe')}")
+    _out(f"exit code:   {raw.get('returncode')}")
+    _out(f"stdout:      {str(raw.get('stdout', '')).strip()[:500]!r}")
+    _out(f"stderr:      {str(raw.get('stderr', '')).strip()[:500]!r}")
+    _out(f"verdict:     {verdict}   (expected: accepted)")
+    _out(f"time:        {elapsed:.1f}s")
+    _out(f"log:         {config.judge_log_path()}")
+    if verdict and verdict[0] == "accepted":
+        _out("OK: the judge works.")
+        return 0
+    _out("PROBLEM: the judge did not return the expected verdict. The output above says why.")
+    return 1
+
+
 def cmd_rejudge(args) -> int:
     """Re-run the independent judge on past verdicts that came from the user's replies."""
     if judge.backend() == "heuristic":
@@ -304,7 +336,7 @@ def cmd_rejudge(args) -> int:
         rows = conn.execute(q + ("" if args.all else " AND project=?"), () if args.all else (project,)).fetchall()
         if not args.force:
             rows = [r for r in rows if r["resolver"] == "user-reply"]
-        n = judge.judge_bets(conn, rows)
+        n = judge.rejudge(conn, rows, project)
     _out(f"delfi: judged {n} of {len(rows)} verdicts.")
     return 0
 
@@ -413,6 +445,8 @@ def build_parser() -> argparse.ArgumentParser:
     bl.add_argument("--sample", type=int, metavar="N", help="N random bets in detail, for a manual audit")
     bl.add_argument("--detail", action="store_true", help="show every listed bet in detail")
     bl.set_defaults(func=cmd_bets)
+
+    sub.add_parser("doctor", help="check the judge end to end").set_defaults(func=cmd_doctor)
 
     rj = sub.add_parser("rejudge", help="re-run the independent judge on verdicts from user replies")
     rj.add_argument("--all", action="store_true", help="all projects")

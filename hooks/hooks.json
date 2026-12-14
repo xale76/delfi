@@ -43,7 +43,7 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/delfi hook stop", "timeout": 10 }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/delfi hook stop", "timeout": 30 }
         ]
       }
     ]
