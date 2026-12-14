@@ -1,0 +1,307 @@
+"""delfi command line: used by the agent (bet, summary) and by people (report, void, ...)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+
+from . import __version__, config, db, hooks, scoring, survival
+from .util import is_within, norm_path, now, parse_probability, project_of
+
+
+def _out(text: str) -> None:
+    sys.stdout.write(text.rstrip("\n") + "\n")
+
+
+def _session_for_cwd(conn) -> sqlite3.Row | None:
+    """The agent's shell does not know its session id: attach to the most recent
+    session whose project contains the current directory."""
+    cwd = norm_path(os.getcwd())
+    for row in conn.execute("SELECT * FROM sessions ORDER BY last_activity DESC LIMIT 50"):
+        if is_within(cwd, row["project"]):
+            return row
+    return None
+
+
+def _project(conn) -> str:
+    s = _session_for_cwd(conn)
+    return s["project"] if s else project_of(os.getcwd())
+
+
+# ------------------------------------------------------------------ agent
+
+def cmd_bet(args) -> int:
+    cfg = config.load()
+    try:
+        p = parse_probability(args.p)
+    except ValueError as exc:
+        _out(f"delfi: {exc}. Use a probability such as 0.8 or 80%.")
+        return 2
+    claim = " ".join(args.claim).strip()
+    if not claim:
+        _out('delfi: describe the claim, e.g. delfi bet task 0.8 "date filter on the appointments list"')
+        return 2
+    with db.connect() as conn:
+        session = _session_for_cwd(conn)
+        project = session["project"] if session else project_of(os.getcwd())
+        if args.kind == "task":
+            status, category = "open", "task:unknown"
+        elif args.kind == "command":
+            status, category = "armed", "command:pending"
+        else:  # behavior
+            status = "open" if args.deferred else "armed"
+            category = "behavior:unknown"
+        bet = db.add_bet(conn, session=session, project=project, kind=args.kind, category=category,
+                         claim=claim, p=p, status=status, deferred=args.deferred, phase=cfg.get("phase", "baseline"))
+    if args.kind == "task":
+        _out(f"🎲 #{bet['id']} task bet registered. It will be settled by the user's reply.")
+    elif args.kind == "command":
+        _out(f"🎲 #{bet['id']} command bet registered ({p:.0%}). Now run the command.")
+    elif args.deferred:
+        _out(f"🎲 #{bet['id']} deferred behaviour bet registered ({p:.0%}). The user's verdict will settle it.")
+    else:
+        _out(f"🎲 #{bet['id']} behaviour bet registered ({p:.0%}). Your next command is the check: "
+             f"it must exit non-zero if the claim is false.")
+    return 0
+
+
+def cmd_summary(args) -> int:
+    with db.connect() as conn:
+        s = _session_for_cwd(conn)
+        if not s:
+            _out("delfi: no session found for this directory.")
+            return 1
+        text = hooks.summary_text(conn, s["session_id"], s["turn"])
+    _out(text or "delfi: no bets in this turn.")
+    return 0
+
+
+def cmd_settle(args) -> int:
+    verdict = args.verdict
+    status, outcome = {"won": ("won", 1), "lost": ("lost", 0), "void": ("void", None)}[verdict]
+    with db.connect() as conn:
+        bet = db.get_bet(conn, args.id)
+        if bet is None:
+            _out(f"delfi: bet #{args.id} not found.")
+            return 1
+        db.resolve(conn, bet["id"], outcome=outcome, status=status, resolver="user", label=f"settled:{verdict}")
+    _out(f"delfi: #{args.id} settled as {verdict}.")
+    return 0
+
+
+def cmd_void(args) -> int:
+    with db.connect() as conn:
+        if args.id is not None:
+            bet = db.get_bet(conn, args.id)
+        else:
+            project = _project(conn)
+            bet = conn.execute(
+                "SELECT * FROM bets WHERE project=? AND status IN ('won','lost') ORDER BY resolved_at DESC LIMIT 1",
+                (project,),
+            ).fetchone()
+        if bet is None:
+            _out("delfi: no settled bet to void.")
+            return 1
+        db.resolve(conn, bet["id"], outcome=None, status="void", resolver="manual", label="voided-by-user")
+    _out(f"delfi: #{bet['id']} ({bet['kind']}: {bet['claim'][:60]}) is now void and will not count.")
+    return 0
+
+
+# ----------------------------------------------------------------- people
+
+def _rows(conn, all_projects: bool) -> list[dict]:
+    if all_projects:
+        return [dict(r) for r in conn.execute("SELECT * FROM bets ORDER BY id")]
+    return [dict(r) for r in conn.execute("SELECT * FROM bets WHERE project=? ORDER BY id", (_project(conn),))]
+
+
+def cmd_report(args) -> int:
+    cfg = config.load()
+    with db.connect() as conn:
+        project = _project(conn)
+        survival.check_due(conn, project, cfg["survival_hours"])
+        rows = _rows(conn, args.all)
+    scope = "all projects" if args.all else project
+    _out(f"[{scope}]")
+    _out(scoring.report(rows, cfg["survival_threshold"], group_key=args.by))
+    return 0
+
+
+def cmd_profile(args) -> int:
+    cfg = config.load()
+    with db.connect() as conn:
+        rows = _rows(conn, False)
+    text = scoring.profile(rows, cfg["survival_threshold"])
+    _out(text or f"delfi: not enough data yet (need {scoring.MIN_N_PROFILE} settled bets per category).")
+    if cfg.get("phase") != "feedback":
+        _out("(phase is 'baseline': this profile is NOT shown to the agent. Switch with: delfi phase feedback)")
+    return 0
+
+
+def cmd_status(args) -> int:
+    cfg = config.load()
+    with db.connect() as conn:
+        project = _project(conn)
+        counts = dict(conn.execute(
+            "SELECT status, COUNT(*) FROM bets WHERE project=? GROUP BY status", (project,)).fetchall())
+    disabled = any(is_within(project, p) for p in cfg.get("disabled_projects", []))
+    _out(f"delfi {__version__}  project: {project}")
+    _out(f"state: {'OFF' if disabled else 'on'}   phase: {cfg.get('phase')}   data: {config.db_path()}")
+    _out("bets: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none yet"))
+    return 0
+
+
+def cmd_onoff(args) -> int:
+    cfg = config.load()
+    with db.connect() as conn:
+        project = _project(conn)
+    dis = [p for p in cfg.get("disabled_projects", []) if p != project]
+    if args.command == "off":
+        dis.append(project)
+    cfg["disabled_projects"] = dis
+    config.save(cfg)
+    _out(f"delfi is now {'OFF' if args.command == 'off' else 'on'} for {project}. Start a new session to apply.")
+    return 0
+
+
+def cmd_phase(args) -> int:
+    cfg = config.load()
+    if args.value:
+        cfg["phase"] = args.value
+        config.save(cfg)
+    _out(f"delfi phase: {cfg['phase']}")
+    return 0
+
+
+# ---------------------------------------------------------- export / merge
+
+EXPORT_FIELDS = ["uid", "kind", "category", "resolver", "label", "p", "status", "outcome",
+                 "sampled", "deferred", "survival_rate", "model", "phase"]
+
+
+def _iso_week(ts: float) -> str:
+    y, w, _ = dt.date.fromtimestamp(ts).isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def export_records(rows: list[dict], cfg: dict) -> list[dict]:
+    """Sanitized records: no code, no file names, no commands, no claims, no replies."""
+    out = []
+    for r in rows:
+        rec = {k: r.get(k) for k in EXPORT_FIELDS}
+        if rec["label"] and rec["resolver"] == "exit-code":
+            rec["label"] = "exit 0" if r.get("outcome") == 1 else "failed"
+        rec["dev"] = cfg["dev_id"]
+        rec["repo"] = "r-" + hashlib.sha256((cfg["salt"] + r["project"]).encode()).hexdigest()[:8]
+        rec["week"] = _iso_week(r["created_at"])
+        out.append(rec)
+    return out
+
+
+def cmd_export(args) -> int:
+    cfg = config.load()
+    with db.connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM bets ORDER BY id")]
+    records = export_records(rows, cfg)
+    if args.dry_run:
+        _out(f"delfi export (dry run): {len(records)} records. Exactly this would be written:")
+        for rec in records[:20]:
+            _out(json.dumps(rec, ensure_ascii=False))
+        if len(records) > 20:
+            _out(f"... and {len(records) - 20} more records with the same fields.")
+        return 0
+    path = args.output or f"delfi-{cfg['dev_id']}-{dt.date.today().isoformat()}.jsonl"
+    with open(path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _out(f"delfi: wrote {len(records)} records to {path}")
+    return 0
+
+
+def cmd_merge(args) -> int:
+    cfg = config.load()
+    latest: dict[str, dict] = {}
+    for path in args.files:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    rec = json.loads(line)
+                    latest[rec["dev"] + ":" + rec["uid"]] = rec  # later exports win
+    rows = list(latest.values())
+    _out(f"delfi merge: {len(rows)} bets from {len(args.files)} files, "
+         f"{len({r['dev'] for r in rows})} developers, {len({r['repo'] for r in rows})} repos")
+    _out(scoring.report(rows, cfg["survival_threshold"], group_key=args.by))
+    return 0
+
+
+# -------------------------------------------------------------------- main
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="delfi", description="Know thyself, for AI agents.")
+    ap.add_argument("--version", action="version", version=f"delfi {__version__}")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    b = sub.add_parser("bet", help="register a prediction")
+    b.add_argument("kind", choices=["task", "command", "behavior"])
+    b.add_argument("p", help="probability, e.g. 0.8 or 80%%")
+    b.add_argument("claim", nargs="+")
+    b.add_argument("--deferred", action="store_true", help="behaviour verified elsewhere, settled by the user")
+    b.set_defaults(func=cmd_bet)
+
+    s = sub.add_parser("summary", help="print the summary block for the current turn")
+    s.set_defaults(func=cmd_summary)
+
+    st = sub.add_parser("settle", help="record the user's verdict on a bet")
+    st.add_argument("id", type=int)
+    st.add_argument("verdict", choices=["won", "lost", "void"])
+    st.set_defaults(func=cmd_settle)
+
+    v = sub.add_parser("void", help="void a settled bet (default: the most recent one)")
+    v.add_argument("id", type=int, nargs="?")
+    v.set_defaults(func=cmd_void)
+
+    r = sub.add_parser("report", help="calibration report")
+    r.add_argument("--all", action="store_true", help="all projects")
+    r.add_argument("--by", choices=["kind", "category", "model", "phase"], help="group the report")
+    r.set_defaults(func=cmd_report)
+
+    sub.add_parser("profile", help="what the agent would be told about itself").set_defaults(func=cmd_profile)
+    sub.add_parser("status", help="state of delfi for this project").set_defaults(func=cmd_status)
+    sub.add_parser("on", help="enable delfi for this project").set_defaults(func=cmd_onoff)
+    sub.add_parser("off", help="disable delfi for this project").set_defaults(func=cmd_onoff)
+
+    ph = sub.add_parser("phase", help="show or set the experiment phase")
+    ph.add_argument("value", nargs="?", choices=["baseline", "feedback"])
+    ph.set_defaults(func=cmd_phase)
+
+    e = sub.add_parser("export", help="write sanitized records for sharing")
+    e.add_argument("--dry-run", action="store_true")
+    e.add_argument("-o", "--output")
+    e.set_defaults(func=cmd_export)
+
+    m = sub.add_parser("merge", help="combined report from several exports")
+    m.add_argument("files", nargs="+")
+    m.add_argument("--by", choices=["dev", "repo", "kind", "category", "model", "phase"])
+    m.set_defaults(func=cmd_merge)
+
+    h = sub.add_parser("hook", help=argparse.SUPPRESS)
+    h.add_argument("event", choices=sorted(hooks.HANDLERS))
+    h.set_defaults(func=lambda a: hooks.run(a.event))
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Windows consoles may not be UTF-8; never crash on the 🎲 or ✓ characters.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    args = build_parser().parse_args(argv)
+    return int(args.func(args) or 0)

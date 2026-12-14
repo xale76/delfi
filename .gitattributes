@@ -1,0 +1,8 @@
+# Shell and Python files must keep LF endings on Windows checkouts,
+# otherwise Git Bash fails on "\r" when running the hooks.
+* text=auto
+bin/* text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.json text eol=lf
+*.md text eol=lf

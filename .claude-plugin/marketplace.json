@@ -1,0 +1,14 @@
+{
+  "name": "delfi",
+  "description": "delfi: calibrated confidence for Claude Code, verified by reality.",
+  "owner": {
+    "name": "delfi authors"
+  },
+  "plugins": [
+    {
+      "name": "delfi",
+      "source": "./",
+      "description": "Claude states calibrated probabilities before acting; reality settles every prediction."
+    }
+  ]
+}

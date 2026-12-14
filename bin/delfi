@@ -1,0 +1,37 @@
+#!/usr/bin/env sh
+# delfi launcher: finds Python 3.10+ once, caches it, and runs the bundled CLI.
+# Works in macOS/Linux shells and in Git Bash on Windows.
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DATA="${DELFI_HOME:-$HOME/.delfi}"
+CACHE="$DATA/python-path"
+
+ok() {
+  "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
+}
+
+PY=""
+if [ -f "$CACHE" ]; then
+  PY="$(cat "$CACHE" 2>/dev/null)"
+  ok "$PY" || PY=""
+fi
+if [ -z "$PY" ]; then
+  for c in python3 python py; do
+    if command -v "$c" >/dev/null 2>&1 && ok "$c"; then
+      PY="$(command -v "$c")"
+      break
+    fi
+  done
+  if [ -n "$PY" ]; then
+    mkdir -p "$DATA" 2>/dev/null && printf '%s' "$PY" > "$CACHE" 2>/dev/null
+  fi
+fi
+
+if [ -z "$PY" ]; then
+  # Never break the session: hooks fail open, the agent gets a clear message.
+  echo "delfi: Python 3.10 or newer not found (tried python3, python, py). delfi is inactive." >&2
+  if [ "$1" = "hook" ]; then exit 0; fi
+  exit 1
+fi
+
+exec "$PY" "$ROOT/lib/run.py" "$@"

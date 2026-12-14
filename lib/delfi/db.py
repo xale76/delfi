@@ -1,0 +1,162 @@
+"""SQLite ledger: bets, sessions and the fingerprints used for survival checks."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from typing import Iterator
+
+from . import config
+from .util import now
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id     TEXT PRIMARY KEY,
+    project        TEXT NOT NULL,
+    model          TEXT,
+    started_at     REAL NOT NULL,
+    last_activity  REAL NOT NULL,
+    turn           INTEGER NOT NULL DEFAULT 0,
+    edits_in_turn  INTEGER NOT NULL DEFAULT 0,
+    stop_blocks    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS bets (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid            TEXT NOT NULL UNIQUE,
+    created_at     REAL NOT NULL,
+    session_id     TEXT,
+    project        TEXT NOT NULL,
+    turn           INTEGER,
+    kind           TEXT NOT NULL,          -- task | command | behavior
+    category       TEXT NOT NULL,
+    claim          TEXT NOT NULL,
+    p              REAL NOT NULL,
+    sampled        INTEGER NOT NULL DEFAULT 0,
+    deferred       INTEGER NOT NULL DEFAULT 0,
+    -- open | armed | bound | awaiting | won | lost | void | expired
+    status         TEXT NOT NULL,
+    tool_use_id    TEXT,
+    signature      TEXT,
+    resolver       TEXT,                   -- exit-code | user-reply | user | manual
+    label          TEXT,                   -- classifier label or note
+    reply_excerpt  TEXT,                   -- local only, never exported
+    resolved_at    REAL,
+    outcome        INTEGER,                -- 1 won, 0 lost, NULL otherwise
+    survival_rate  REAL,
+    survival_at    REAL,
+    model          TEXT,
+    phase          TEXT
+);
+
+CREATE INDEX IF NOT EXISTS bets_session ON bets(session_id, turn);
+CREATE INDEX IF NOT EXISTS bets_status ON bets(status);
+CREATE INDEX IF NOT EXISTS bets_project ON bets(project);
+
+CREATE TABLE IF NOT EXISTS fingerprints (
+    bet_id   INTEGER NOT NULL,
+    file     TEXT NOT NULL,
+    hash     TEXT NOT NULL,
+    count    INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (bet_id, file, hash)
+);
+"""
+
+OPEN_STATES = ("open", "armed", "bound", "awaiting")
+FINAL_STATES = ("won", "lost", "void", "expired")
+
+
+@contextmanager
+def connect() -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(str(config.db_path()), timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- sessions
+
+def touch_session(conn, session_id: str, project: str, model: str | None = None) -> sqlite3.Row:
+    t = now()
+    row = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO sessions(session_id, project, model, started_at, last_activity) VALUES (?,?,?,?,?)",
+            (session_id, project, model, t, t),
+        )
+    else:
+        conn.execute(
+            "UPDATE sessions SET last_activity=?, model=COALESCE(?, model) WHERE session_id=?",
+            (t, model, session_id),
+        )
+    return conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+
+
+def new_turn(conn, session_id: str) -> int:
+    conn.execute(
+        "UPDATE sessions SET turn=turn+1, edits_in_turn=0, stop_blocks=0, last_activity=? WHERE session_id=?",
+        (now(), session_id),
+    )
+    return conn.execute("SELECT turn FROM sessions WHERE session_id=?", (session_id,)).fetchone()["turn"]
+
+
+def current_session(conn, project: str) -> sqlite3.Row | None:
+    """The most recently active session of a project.
+
+    The CLI runs inside the agent's shell, which does not know the session id,
+    so it attaches to the latest session the hooks saw for this project.
+    """
+    return conn.execute(
+        "SELECT * FROM sessions WHERE project=? ORDER BY last_activity DESC LIMIT 1", (project,)
+    ).fetchone()
+
+
+# -------------------------------------------------------------------- bets
+
+def add_bet(conn, *, session: sqlite3.Row | None, project: str, kind: str, category: str,
+            claim: str, p: float, status: str, sampled: bool = False, deferred: bool = False,
+            phase: str = "baseline") -> sqlite3.Row:
+    cur = conn.execute(
+        """INSERT INTO bets(uid, created_at, session_id, project, turn, kind, category, claim, p,
+                            sampled, deferred, status, model, phase)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            uuid.uuid4().hex[:12], now(),
+            session["session_id"] if session else None, project,
+            session["turn"] if session else None,
+            kind, category, claim.strip()[:300], p, int(sampled), int(deferred), status,
+            session["model"] if session else None, phase,
+        ),
+    )
+    return conn.execute("SELECT * FROM bets WHERE id=?", (cur.lastrowid,)).fetchone()
+
+
+def resolve(conn, bet_id: int, *, outcome: int | None, status: str, resolver: str,
+            label: str | None = None, excerpt: str | None = None) -> None:
+    conn.execute(
+        """UPDATE bets SET status=?, outcome=?, resolver=?, label=COALESCE(?, label),
+                          reply_excerpt=COALESCE(?, reply_excerpt), resolved_at=?
+           WHERE id=?""",
+        (status, outcome, resolver, label, excerpt, now(), bet_id),
+    )
+
+
+def get_bet(conn, bet_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM bets WHERE id=?", (bet_id,)).fetchone()
+
+
+def turn_bets(conn, session_id: str, turn: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM bets WHERE session_id=? AND turn=? ORDER BY id", (session_id, turn)
+    ).fetchall()
+
+
+def to_json(row: sqlite3.Row) -> str:
+    return json.dumps(dict(row), ensure_ascii=False)
