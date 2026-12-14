@@ -77,6 +77,7 @@ MIGRATIONS = {
         "ambiguous_reply": "TEXT",  # a message that may be a verdict on this or another bet
         "clarify_asked": "INTEGER", # 1 once the user has been asked which work it referred to
         "judge_log": "TEXT",        # every judge decision on this bet, settling or not (local only)
+        "expect_fail": "INTEGER",   # 1: the bet is that the command FAILS (e.g. a test written before the fix)
     },
 }
 

@@ -17,10 +17,11 @@ Run delfi with the Bash tool (not PowerShell), by its full path:
 |---|---|---|
 | Before the first file edit for a user request | `delfi bet task <p> "<what you will deliver>"` | The user's next reply: accepted, correction, or new request (void) |
 | Before a build, test, migration, deploy or lint command | `delfi bet command <p> "<what you expect>"`, then run the command | The command's exit code |
+| Same, when you expect the command to FAIL (e.g. a test written before the fix) | `delfi bet command <p> "<what you expect>" --expect-fail`, then run the command | The command's exit code: the bet wins if it fails |
 | Before saying the work is done, if you changed files | `delfi bet behavior <p> "<observable claim>"`, then run a check | The check's exit code |
 | Same, when it can only be verified elsewhere | `delfi bet behavior <p> "<claim>" --deferred` | The user's verdict |
 
-`p` is the probability that you are right, between 0 and 1 (`0.8` or `80%`).
+`p` is the probability that you are right, between 0 and 1 (`0.8` or `80%`). For command bets that is the probability that the command succeeds, or that it fails when you use `--expect-fail`.
 
 ## How to bet well
 

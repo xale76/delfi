@@ -47,6 +47,8 @@ Run delfi with the Bash tool (not PowerShell), always by this exact path:
    p = probability that the user accepts the result without asking for any correction.
 2. Before a build, test, migration, deploy or lint command:
      {d} bet command <p> "<what you expect>"
+   p = probability that the command SUCCEEDS (exit code 0). If you expect it to FAIL (e.g. a test written
+   before the fix), add --expect-fail: then p = probability that it fails as expected.
    then run that command as your next command, on its own (no `;`, `|` or `||` after it), so that its own
    exit code settles the bet.
 3. Before saying the work is done, if you changed files:
@@ -121,9 +123,8 @@ def _settle_bound(conn, project: str) -> None:
         results = transcript.tool_results(path, [r["tool_use_id"] for r in rows])
         for r in rows:
             if r["tool_use_id"] in results:
-                failed = results[r["tool_use_id"]]
-                db.resolve(conn, r["id"], outcome=0 if failed else 1, status="lost" if failed else "won",
-                           resolver="exit-code", label="failed (transcript)" if failed else "exit 0 (transcript)")
+                bet = db.get_bet(conn, r["id"])
+                _settle_command(conn, bet, failed=results[r["tool_use_id"]], detail="failed (transcript)")
 
 
 def _armed(conn, session_id: str, kind: str | None = None):
@@ -135,10 +136,27 @@ def _armed(conn, session_id: str, kind: str | None = None):
     return conn.execute(q + " ORDER BY id DESC LIMIT 1", args).fetchone()
 
 
+def _settle_command(conn, bet, failed: bool, detail: str = "", interrupted: bool = False) -> None:
+    """Settle a bet bound to a command from its exit status.
+
+    A normal bet wins when the command succeeds. An --expect-fail bet wins when it fails.
+    """
+    if interrupted:
+        db.resolve(conn, bet["id"], outcome=None, status="void", resolver="exit-code", label="interrupted")
+        return
+    won = failed if bet["expect_fail"] else not failed
+    label = (detail or "failed") if failed else "exit 0"
+    if bet["expect_fail"]:
+        label += " (failure was expected)" if failed else " (a failure was expected)"
+    db.resolve(conn, bet["id"], outcome=int(won), status="won" if won else "lost", resolver="exit-code",
+               label=label)
+
+
 def _bind(conn, bet, tool_use_id: str, info: dict, sampled: bool = False) -> None:
     category = bet["category"]
     if bet["kind"] == "command":
-        category = ("sampled-" if sampled else "") + signatures.command_category(info)
+        category = ("sampled-" if sampled else "") + ("xfail-" if bet["expect_fail"] else "") + \
+            signatures.command_category(info)
     conn.execute(
         "UPDATE bets SET status='bound', tool_use_id=?, signature=?, category=?, sampled=? WHERE id=?",
         (tool_use_id, info["signature"], category, int(sampled or bet["sampled"]), bet["id"]),
@@ -194,7 +212,8 @@ def summary_text(conn, session_id: str, turn: int, mark_shown: bool = False, ext
         mark = {"won": "✓ won", "lost": "✗ lost", "void": "void", "expired": "expired"}.get(r["status"])
         if mark is None:
             mark = "awaiting verification" if r["deferred"] else "pending"
-        lines.append(f"#{r['id']} {r['kind']:<9} {claim}  ({r['p']:.0%}) {mark}")
+        xfail = ", expects failure" if r["expect_fail"] else ""
+        lines.append(f"#{r['id']} {r['kind']:<9} {claim}  ({r['p']:.0%}{xfail}) {mark}")
     groups: dict[str, list] = {}
     for r in unclear:
         groups.setdefault(r["ambiguous_reply"], []).append(r)
@@ -391,7 +410,7 @@ def post_tool_use(data: dict) -> dict | None:
             bet = conn.execute("SELECT * FROM bets WHERE tool_use_id=? AND status='bound'",
                                (data.get("tool_use_id", ""),)).fetchone()
             if bet:
-                db.resolve(conn, bet["id"], outcome=1, status="won", resolver="exit-code", label="exit 0")
+                _settle_command(conn, bet, failed=False)
         elif tool in EDIT_TOOLS:
             conn.execute("UPDATE sessions SET edits_in_turn=edits_in_turn+1 WHERE session_id=?",
                          (session["session_id"],))
@@ -418,11 +437,8 @@ def post_tool_use_failure(data: dict) -> dict | None:
         bet = conn.execute("SELECT * FROM bets WHERE tool_use_id=? AND status='bound'",
                            (data.get("tool_use_id", ""),)).fetchone()
         if bet:
-            if data.get("is_interrupt"):
-                db.resolve(conn, bet["id"], outcome=None, status="void", resolver="exit-code", label="interrupted")
-            else:
-                err = (data.get("error") or "").splitlines()[0][:80] if data.get("error") else "failed"
-                db.resolve(conn, bet["id"], outcome=0, status="lost", resolver="exit-code", label=err)
+            err = (data.get("error") or "").splitlines()[0][:80] if data.get("error") else "failed"
+            _settle_command(conn, bet, failed=True, detail=err, interrupted=bool(data.get("is_interrupt")))
     return None
 
 

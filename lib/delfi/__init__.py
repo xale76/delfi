@@ -4,4 +4,4 @@ Agents state calibrated probabilities before acting; reality settles every
 prediction; the agent gets back an honest profile of where its confidence holds.
 """
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"

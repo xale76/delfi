@@ -67,12 +67,20 @@ def cmd_bet(args) -> int:
         else:  # behavior
             status = "open" if args.deferred else "armed"
             category = "behavior:unknown"
+        if args.expect_fail and args.kind != "command":
+            _out("delfi: --expect-fail only applies to command bets.")
+            return 2
         bet = db.add_bet(conn, session=session, project=project, kind=args.kind, category=category,
                          claim=claim, p=p, status=status, deferred=args.deferred, phase=cfg.get("phase", "baseline"))
+        if args.expect_fail:
+            conn.execute("UPDATE bets SET expect_fail=1 WHERE id=?", (bet["id"],))
     if args.kind == "task":
         _out(f"🎲 #{bet['id']} task bet registered. It will be settled by the user's reply.")
+    elif args.kind == "command" and args.expect_fail:
+        _out(f"🎲 #{bet['id']} command bet registered: {p:.0%} that the command FAILS as expected. "
+             "Now run the command.")
     elif args.kind == "command":
-        _out(f"🎲 #{bet['id']} command bet registered ({p:.0%}). Now run the command.")
+        _out(f"🎲 #{bet['id']} command bet registered: {p:.0%} that the command succeeds. Now run the command.")
     elif args.deferred:
         _out(f"🎲 #{bet['id']} deferred behaviour bet registered ({p:.0%}). The user's verdict will settle it.")
     else:
@@ -176,6 +184,8 @@ def _bet_detail(r) -> str:
         lines.append("  deferred   verified elsewhere, settled by the user")
     if r["sampled"]:
         lines.append("  sampled    chosen at random by delfi")
+    if r["expect_fail"]:
+        lines.append("  expects    the command to FAIL (stated p is the probability that it fails)")
     if r["survival_rate"] is not None:
         lines.append(f"  survival   {r['survival_rate']:.0%} of the lines still intact ({_when(r['survival_at'])})")
     for title, key in (("request", "request"), ("delivered", "delivered"), ("user reply", "reply_excerpt")):
@@ -356,7 +366,7 @@ def cmd_rejudge(args) -> int:
 # ---------------------------------------------------------- export / merge
 
 EXPORT_FIELDS = ["uid", "kind", "category", "resolver", "label", "heuristic_label", "p", "status", "outcome",
-                 "sampled", "deferred", "survival_rate", "model", "phase"]
+                 "sampled", "deferred", "expect_fail", "survival_rate", "model", "phase"]
 
 
 def _iso_week(ts: float) -> str:
@@ -369,8 +379,10 @@ def export_records(rows: list[dict], cfg: dict) -> list[dict]:
     out = []
     for r in rows:
         rec = {k: r.get(k) for k in EXPORT_FIELDS}
-        if rec["label"] and rec["resolver"] == "exit-code":
-            rec["label"] = "exit 0" if r.get("outcome") == 1 else "failed"
+        if rec["label"] and rec["resolver"] == "exit-code" and r.get("outcome") is not None:
+            # The command's real exit status, also for --expect-fail bets (where winning means it failed).
+            exited_ok = (r.get("outcome") == 1) != bool(r.get("expect_fail"))
+            rec["label"] = "exit 0" if exited_ok else "failed"
         rec["dev"] = cfg["dev_id"]
         rec["repo"] = "r-" + hashlib.sha256((cfg["salt"] + r["project"]).encode()).hexdigest()[:8]
         rec["week"] = _iso_week(r["created_at"])
@@ -427,6 +439,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("p", help="probability, e.g. 0.8 or 80%%")
     b.add_argument("claim", nargs="+")
     b.add_argument("--deferred", action="store_true", help="behaviour verified elsewhere, settled by the user")
+    b.add_argument("--expect-fail", action="store_true",
+                   help="command bets: you expect the command to FAIL; p is the probability that it fails")
     b.set_defaults(func=cmd_bet)
 
     s = sub.add_parser("summary", help="print the summary block for the current turn")

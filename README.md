@@ -38,7 +38,7 @@ the uncomfortable bets. Claude only states the probability.
 | Bet | When it is required | How it is settled |
 |---|---|---|
 | **task** | Before the first file edit for a request | Your verdict, whenever you give it: right after, or later after testing on a server, even in another session. An independent judge decides which work each of your messages is about, and asks you when it can't tell |
-| **command** | Before build, test, migration, deploy and lint commands, plus a random sample of other commands | The command's exit code |
+| **command** | Before build, test, migration, deploy and lint commands, plus a random sample of other commands | The command's exit code. `p` is the probability that it succeeds. With `--expect-fail`, the bet is that it fails (for example a test written before the fix), and it is reported separately |
 | **behavior** | Before Claude says "done" after changing files | A check that must exit non-zero if the claim is false, ideally comparing two independent paths. Or `--deferred`, which waits for your verdict when the behaviour can only be verified elsewhere, such as on a server |
 
 Line survival adds a fourth, secondary signal. delfi fingerprints the lines Claude wrote. After

@@ -347,6 +347,54 @@ class EndToEndTests(Sandbox):
             ("the server starts on port 8000", "won", "exit 0", "run:python"),
         ])
 
+    def test_expected_failure(self):
+        """A test written before the fix must fail: betting on that failure must not count as lost."""
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="scrivi il test che riproduce il bug, poi correggilo")
+        code, out = self.cli("bet", "command", "0.9", "the new test fails before the fix", "--expect-fail")
+        self.assertIn("90% that the command FAILS", out)
+        self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "pytest tests/test_dates.py"},
+                  tool_use_id="x1")
+        self.hook("post_tool_use_failure", tool_name="Bash", tool_use_id="x1", error="Exit code 1\n1 failed")
+        self.cli("bet", "command", "0.85", "the test passes after the fix")
+        self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "pytest tests/test_dates.py"},
+                  tool_use_id="x2")
+        self.hook("post_tool_use", tool_name="Bash", tool_use_id="x2", tool_response={})
+        self.cli("bet", "command", "0.6", "the old test still fails", "--expect-fail")
+        self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "pytest tests/test_old.py"},
+                  tool_use_id="x3")
+        self.hook("post_tool_use", tool_name="Bash", tool_use_id="x3", tool_response={})
+        with db.connect() as conn:
+            rows = [tuple(r) for r in conn.execute(
+                "SELECT status, outcome, category, label FROM bets WHERE kind='command' ORDER BY id")]
+            summary = hooks.summary_text(conn, self.sid, 1)
+        self.assertEqual(rows, [
+            ("won", 1, "xfail-test:python", "Exit code 1 (failure was expected)"),
+            ("won", 1, "test:python", "exit 0"),
+            ("lost", 0, "xfail-test:python", "exit 0 (a failure was expected)"),
+        ])
+        self.assertIn("(90%, expects failure) ✓ won", summary)
+        out_file = self.tmp / "x.jsonl"
+        self.cli("export", "-o", str(out_file))
+        labels = [json.loads(l)["label"] for l in out_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(labels, ["failed", "exit 0", "exit 0"])  # the commands' real exit status
+        code, out = self.cli("bet", "task", "0.8", "x", "--expect-fail")
+        self.assertEqual(code, 2)
+
+    def test_expected_failure_from_transcript(self):
+        log = self.tmp / "t.jsonl"
+        log.write_text(json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_X", "is_error": True}]}}) + "\n", encoding="utf-8")
+        self.hook("session_start", source="startup", transcript_path=str(log))
+        self.hook("user_prompt_submit", prompt="red phase", transcript_path=str(log))
+        self.cli("bet", "command", "0.8", "test fails first", "--expect-fail")
+        self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "dotnet test"}, tool_use_id="toolu_X",
+                  transcript_path=str(log))
+        self.hook("stop", last_assistant_message="── delfi ──", stop_hook_active=False, transcript_path=str(log))
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets").fetchone()
+        self.assertEqual((bet["status"], bet["category"]), ("won", "xfail-test:dotnet"))
+
     def test_transcript_settles_a_bet_whose_event_was_lost(self):
         log = self.tmp / "transcript.jsonl"
         log.write_text("", encoding="utf-8")
