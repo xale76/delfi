@@ -85,8 +85,9 @@ For people:
 | `/delfi:void [id]` | Void a bet that was judged wrongly (default: the last one) |
 | `/delfi:off`, `/delfi:on` | Switch delfi off or on for this project |
 
-For the agent, available on its PATH: `delfi bet`, `delfi settle`, `delfi summary`. For
-experiments: `delfi phase`, `delfi export`, `delfi merge`.
+For the agent: `delfi bet`, `delfi settle`, `delfi summary`. The agent is given the launcher's
+full path at session start, because the plugin's `bin/` folder is not on its PATH in every
+Claude Code environment. For experiments: `delfi phase`, `delfi export`, `delfi merge`.
 
 ## An experiment, not just a tool
 
@@ -130,7 +131,8 @@ These are known, and listed so you can judge the data:
   quality. That's why it is reported separately and never decides a bet.
 - **One active session per project.** The agent's shell doesn't know its session id, so the
   CLI attaches to the most recent session for the current directory.
-- **Windows needs Git Bash.** The hooks are POSIX shell scripts.
+- **Windows needs Git Bash.** The hooks are POSIX shell scripts. Commands the agent runs
+  through PowerShell are intercepted too.
 
 ## Roadmap
 

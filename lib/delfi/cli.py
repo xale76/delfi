@@ -149,9 +149,20 @@ def cmd_status(args) -> int:
         project = _project(conn)
         counts = dict(conn.execute(
             "SELECT status, COUNT(*) FROM bets WHERE project=? GROUP BY status", (project,)).fetchall())
+        sessions = conn.execute("SELECT COUNT(*) AS n, MAX(last_activity) AS last FROM sessions WHERE project=?",
+                                (project,)).fetchone()
     disabled = any(is_within(project, p) for p in cfg.get("disabled_projects", []))
     _out(f"delfi {__version__}  project: {project}")
     _out(f"state: {'OFF' if disabled else 'on'}   phase: {cfg.get('phase')}   data: {config.db_path()}")
+    if sessions["n"]:
+        ago = int(now() - sessions["last"])
+        _out(f"hooks: active ({sessions['n']} sessions seen here, last activity {ago}s ago)")
+    else:
+        _out("hooks: NOT SEEN in this project yet. Start a new session after installing; if this persists, "
+             "the hooks are not running (on Windows they need Git Bash).")
+    errors = config.log_path()
+    if errors.exists() and errors.stat().st_size:
+        _out(f"errors: see {errors}")
     _out("bets: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none yet"))
     return 0
 

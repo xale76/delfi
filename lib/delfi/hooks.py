@@ -14,23 +14,41 @@ import re
 import sys
 
 from . import classify, config, db, scoring, signatures, survival
-from .util import is_within, log_error, norm_path, now, project_of
+from .util import is_within, log_error, now, project_of
 
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+# On Windows the agent can run commands through PowerShell as well as Bash.
+SHELL_TOOLS = {"Bash", "PowerShell"}
 SUMMARY_MARKER = re.compile(r"[─\-]{2}\s*delfi\s*[─\-]{2}", re.IGNORECASE)
 
-PROTOCOL = """\
+
+def delfi_cmd() -> str:
+    """Absolute, quoted path of the delfi launcher.
+
+    The plugin's bin/ directory is not on the agent's PATH in every Claude Code
+    environment (it is not in the Windows desktop app), so the agent is always
+    given the full path. Forward slashes work in Git Bash on Windows too.
+    """
+    root = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return '"' + os.path.join(root, "bin", "delfi").replace("\\", "/") + '"'
+
+
+def protocol() -> str:
+    d = delfi_cmd()
+    return f"""\
 delfi is active in this project: you state calibrated probabilities before acting and reality settles them.
-`delfi` is on your PATH. Use it through the Bash tool.
+Run delfi with the Bash tool (not PowerShell), always by this exact path:
+  {d}
 
 1. Before the FIRST file edit for each user request:
-     delfi bet task <p> "<what you will deliver>"
+     {d} bet task <p> "<what you will deliver>"
    p = probability that the user accepts the result without asking for any correction.
 2. Before a build, test, migration, deploy or lint command:
-     delfi bet command <p> "<what you expect>"
+     {d} bet command <p> "<what you expect>"
    then run that command as your next command.
 3. Before saying the work is done, if you changed files:
-     delfi bet behavior <p> "<observable claim about behaviour>"
+     {d} bet behavior <p> "<observable claim about behaviour>"
    then, as your very next command, run a check that exits non-zero if the claim is false.
    Prefer checks that compare two independent paths (e.g. the page or API result vs a direct database query).
    If the behaviour can only be verified elsewhere (a server, a device), add --deferred instead of a check.
@@ -137,11 +155,12 @@ def session_start(data: dict) -> dict | None:
     project = project_of(data.get("cwd"))
     if _disabled(cfg, project):
         return None
+    d = delfi_cmd()
     with db.connect() as conn:
         session = db.touch_session(conn, data["session_id"], project, data.get("model"))
         _expire(conn, cfg, project)
         survival.check_due(conn, project, cfg["survival_hours"])
-        parts = [PROTOCOL]
+        parts = [protocol()]
         pending = conn.execute(
             """SELECT * FROM bets WHERE project=? AND status='awaiting' AND session_id != ?
                ORDER BY id DESC LIMIT 5""",
@@ -152,7 +171,7 @@ def session_start(data: dict) -> dict | None:
             parts.append(
                 "Unresolved bets from earlier sessions are waiting for the user's verdict:\n" + items +
                 "\nAt a natural moment, ask the user ONCE, briefly, how these went. Record exactly what they say "
-                "with `delfi settle <id> won|lost|void` (void if it was a change of requirements, not a mistake). "
+                f"with `{d} settle <id> won|lost|void` (void if it was a change of requirements, not a mistake). "
                 "Do not guess: if the user does not say, leave them open."
             )
         if cfg.get("phase") == "feedback":
@@ -201,9 +220,10 @@ def pre_tool_use(data: dict) -> dict | None:
         return None
     tool = data.get("tool_name", "")
     tin = data.get("tool_input") or {}
+    d = delfi_cmd()
     with db.connect() as conn:
         session = db.touch_session(conn, data["session_id"], project)
-        if tool == "Bash":
+        if tool in SHELL_TOOLS:
             command = tin.get("command", "")
             info = signatures.classify_command(command)
             if any(signatures.segment_signature(s).startswith("delfi")
@@ -222,7 +242,8 @@ def pre_tool_use(data: dict) -> dict | None:
                     return None
                 return _deny(
                     f"delfi: `{info['signature']}` is a {info['action']} command. Before running it, register "
-                    f"your prediction:\n  delfi bet command <p> \"<what you expect>\"\nthen run the same command again."
+                    f"your prediction with the Bash tool:\n  {d} bet command <p> \"<what you expect>\"\n"
+                    "then run the same command again."
                 )
             if not info["read_only"] and _sample_hit(tool_use_id, cfg["sample_rate"]):
                 armed = _armed(conn, session["session_id"], "command")
@@ -230,8 +251,8 @@ def pre_tool_use(data: dict) -> dict | None:
                     _bind(conn, armed, tool_use_id, info, sampled=True)
                     return None
                 return _deny(
-                    "delfi randomly sampled this command for a bet. Register what you expect:\n"
-                    "  delfi bet command <p> \"<what you expect this command to do>\"\n"
+                    "delfi randomly sampled this command for a bet. Register what you expect with the Bash tool:\n"
+                    f"  {d} bet command <p> \"<what you expect this command to do>\"\n"
                     "then run the same command again."
                 )
             return None
@@ -241,8 +262,8 @@ def pre_tool_use(data: dict) -> dict | None:
                 return None
             if _task_bet_in_turn(conn, session) is None:
                 return _deny(
-                    "delfi: before the first file change for this request, register your task bet:\n"
-                    "  delfi bet task <p> \"<what you will deliver>\"\n"
+                    "delfi: before the first file change for this request, register your task bet "
+                    f"with the Bash tool:\n  {d} bet task <p> \"<what you will deliver>\"\n"
                     "p = probability that the user accepts the result without asking for corrections. Then retry."
                 )
     return None
@@ -256,7 +277,7 @@ def post_tool_use(data: dict) -> dict | None:
     tool = data.get("tool_name", "")
     with db.connect() as conn:
         session = db.touch_session(conn, data["session_id"], project)
-        if tool == "Bash":
+        if tool in SHELL_TOOLS:
             bet = conn.execute("SELECT * FROM bets WHERE tool_use_id=? AND status='bound'",
                                (data.get("tool_use_id", ""),)).fetchone()
             if bet:
@@ -280,7 +301,7 @@ def post_tool_use_failure(data: dict) -> dict | None:
     project = project_of(data.get("cwd"))
     if _disabled(cfg, project):
         return None
-    if data.get("tool_name") != "Bash":
+    if data.get("tool_name") not in SHELL_TOOLS:
         return None
     with db.connect() as conn:
         db.touch_session(conn, data["session_id"], project)
@@ -300,6 +321,7 @@ def stop(data: dict) -> dict | None:
     project = project_of(data.get("cwd"))
     if _disabled(cfg, project):
         return None
+    d = delfi_cmd()
     with db.connect() as conn:
         session = db.touch_session(conn, data["session_id"], project)
         sid, turn = session["session_id"], session["turn"]
@@ -315,10 +337,10 @@ def stop(data: dict) -> dict | None:
         if session["edits_in_turn"] > 0 and not has_behavior and can_block:
             conn.execute("UPDATE sessions SET stop_blocks=stop_blocks+1 WHERE session_id=?", (sid,))
             return {"decision": "block", "reason": (
-                "delfi: you changed files in this turn but made no behaviour bet. Before finishing:\n"
-                "  delfi bet behavior <p> \"<observable claim about what now works>\"\n"
+                "delfi: you changed files in this turn but made no behaviour bet. Before finishing, with the "
+                f"Bash tool:\n  {d} bet behavior <p> \"<observable claim about what now works>\"\n"
                 "then run a check that exits non-zero if the claim is false. If it can only be verified "
-                "elsewhere (server, device), use --deferred instead of a check. Then finish your reply.")}
+                "elsewhere (server, device), add --deferred instead of a check. Then finish your reply.")}
 
         # Task bets and deferred behaviour bets wait for the user's verdict.
         stack = None

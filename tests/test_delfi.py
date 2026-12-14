@@ -151,7 +151,7 @@ class Sandbox(unittest.TestCase):
 class EndToEndTests(Sandbox):
     def test_full_turn(self):
         ctx = self.hook("session_start", source="startup", model="claude-opus-5-5")
-        self.assertIn("delfi bet task", ctx["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("bin/delfi\" bet task", ctx["hookSpecificOutput"]["additionalContext"])
         self.hook("user_prompt_submit", prompt="Aggiungi un filtro per data nella lista appuntamenti")
 
         target = self.project / "AppointmentsController.vb"
@@ -263,6 +263,30 @@ class EndToEndTests(Sandbox):
                             tool_use_id="z")
         self.assertTrue(self.denied(out))
         self.assertIn("randomly sampled", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_powershell_and_absolute_path(self):
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="build it")
+        with mock.patch.dict(os.environ, {"CLAUDE_PLUGIN_ROOT": "C:\\Users\\a\\.claude\\plugins\\delfi"}):
+            ctx = self.hook("session_start", source="resume")
+            out = self.hook("pre_tool_use", tool_name="PowerShell",
+                            tool_input={"command": '& "C:\\VS\\MSBuild.exe" Portal.sln'}, tool_use_id="p1")
+        path = '"C:/Users/a/.claude/plugins/delfi/bin/delfi"'
+        self.assertIn(path + " bet task", ctx["hookSpecificOutput"]["additionalContext"])
+        self.assertTrue(self.denied(out))
+        self.assertIn(path + " bet command", out["hookSpecificOutput"]["permissionDecisionReason"])
+        # The agent's own delfi call, by absolute path, is never intercepted.
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Bash",
+                                    tool_input={"command": path + ' bet command 0.8 "builds"'}, tool_use_id="p2"))
+        self.cli("bet", "command", "0.8", "builds")
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="PowerShell",
+                                    tool_input={"command": '& "C:\\VS\\MSBuild.exe" Portal.sln'}, tool_use_id="p3"))
+        self.hook("post_tool_use_failure", tool_name="PowerShell", tool_use_id="p3", error="Exit code 1")
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets WHERE kind='command'").fetchone()
+        self.assertEqual((bet["status"], bet["category"]), ("lost", "build:dotnet"))
+        code, out = self.cli("status")
+        self.assertIn("hooks: active", out)
 
     def test_disabled_project_is_silent(self):
         self.hook("session_start", source="startup")

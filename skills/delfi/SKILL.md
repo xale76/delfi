@@ -8,6 +8,9 @@ description: Reference for the delfi calibration protocol. Use when delfi blocks
 delfi asks you to state calibrated probabilities before acting. Reality settles every
 bet, and the results show where your confidence holds and where it does not.
 
+Run delfi with the Bash tool (not PowerShell), by its full path:
+`"${CLAUDE_PLUGIN_ROOT}/bin/delfi"`. Below it is written `delfi` for short.
+
 ## The three bets
 
 | When | Command | Settled by |
