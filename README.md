@@ -67,7 +67,7 @@ Requirements: Claude Code, Python 3.10 or newer, and on Windows Git Bash (which 
 uses for its shell). There are no Python dependencies.
 
 ```
-/plugin marketplace add <owner>/delfi
+/plugin marketplace add xale76/delfi
 /plugin install delfi@delfi
 ```
 
