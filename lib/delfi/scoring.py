@@ -84,6 +84,8 @@ def signals(rows: Iterable[dict], survival_threshold: float = 0.8) -> dict[str, 
                 signal = "judgment"
             elif r["kind"] == "behavior":
                 signal = "behavior-deferred" if r["deferred"] else "behavior-check"
+            elif r["kind"] == "delegation":
+                signal = "delegation"
             else:
                 signal = "command-sampled" if r["sampled"] else "command"
             out[signal].append((r["category"], r["p"], int(r["outcome"])))
@@ -93,7 +95,8 @@ def signals(rows: Iterable[dict], survival_threshold: float = 0.8) -> dict[str, 
     return out
 
 
-SIGNAL_ORDER = ["judgment", "behavior-check", "behavior-deferred", "survival", "command", "command-sampled"]
+SIGNAL_ORDER = ["judgment", "behavior-check", "behavior-deferred", "survival", "command", "command-sampled",
+                "delegation"]
 SIGNAL_TITLES = {
     "judgment": "Your judgment (task accepted without corrections)",
     "behavior-check": "Behaviour verified by a check",
@@ -101,6 +104,7 @@ SIGNAL_TITLES = {
     "survival": "Code survival (lines still intact after the survival window)",
     "command": "Critical commands (build, test, migration, deploy, lint)",
     "command-sampled": "Randomly sampled commands",
+    "delegation": "Delegations (worker's result used without redo)",
 }
 
 
@@ -126,10 +130,35 @@ def report(rows: list[dict], survival_threshold: float = 0.8, group_key: str | N
         lines.append(f"void rate {by_status['void'] / total:.0%} (new requests and unclear replies are not judged)")
 
     groups = {"all": rows}
-    if group_key:
+    if group_key == "skills":
+        # A task can use several skills: it counts in each of their groups.
         groups = defaultdict(list)
         for r in rows:
-            groups[str(r.get(group_key))].append(r)
+            for name in (r.get("skills") or "(none)").split(","):
+                groups[name].append(r)
+    elif group_key == "advisor":
+        groups = defaultdict(list)
+        for r in rows:
+            if r.get("kind") != "task":
+                continue
+            if not r.get("advisor_model"):
+                groups["no advisor available"].append(r)
+            elif r.get("advisor_calls"):
+                groups["advisor consulted"].append(r)
+            else:
+                groups["advisor available, not consulted"].append(r)
+    elif group_key == "plan":
+        groups = defaultdict(list)
+        for r in rows:
+            if r.get("kind") == "task":
+                groups[f"planned by {r['planned_by']}" if r.get("planned_by") else "no plan mode"].append(r)
+    elif group_key:
+        groups = defaultdict(list)
+        for r in rows:
+            value = r.get(group_key)
+            if group_key == "agent_type" and value is None:
+                value = "(main agent)"
+            groups[str(value)].append(r)
 
     for gname, grows in sorted(groups.items()):
         if group_key:
@@ -175,6 +204,8 @@ _ADVICE = {
     ("command", "over"): "run it rather than assume it will pass, and check prerequisites first.",
     ("command-sampled", "over"): "your expectations about ordinary commands are often wrong: check before relying "
                                  "on their output.",
+    ("delegation", "over"): "your workers' results are often redone here: give them more context, or choose a "
+                            "stronger model for this kind of delegation.",
 }
 
 
@@ -205,3 +236,32 @@ def profile(rows: list[dict], survival_threshold: float = 0.8) -> str:
     if not statements:
         return ""
     return "Your calibration in this project so far:\n" + "\n".join(statements)
+
+
+def routing(rows: list[dict], min_n: int = 5) -> str:
+    """Per kind of delegation and model: how often the result was usable, and tokens per usable result.
+
+    The cheapest model is not the one with the fewest tokens per run: a result that has to be
+    redone costs its tokens and then the redo's.
+    """
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for r in rows:
+        if r.get("outcome") is None:
+            continue
+        groups[(r["category"].split(":", 1)[-1], r.get("model") or "inherit")].append(r)
+    lines = []
+    for (subagent, model), items in sorted(groups.items()):
+        if len(items) < min_n:
+            continue
+        usable = sum(int(r["outcome"]) for r in items)
+        stated = sum(r["p"] for r in items) / len(items)
+        tokens = [r["total_tokens"] for r in items if r.get("total_tokens")]
+        cost = ""
+        if tokens and usable:
+            cost = f", ~{sum(tokens) / usable / 1000:.0f}k tokens per usable result"
+        lines.append(f"- {subagent} on {model}: usable {usable}/{len(items)} ({usable / len(items):.0%}), "
+                     f"you stated {stated:.0%}{cost}")
+    if not lines:
+        return ""
+    return ("Delegations in this project so far (choose the worker's model with this in mind; "
+            "a result that must be redone costs twice):\n" + "\n".join(lines))

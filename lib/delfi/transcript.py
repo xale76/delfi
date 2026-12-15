@@ -25,6 +25,35 @@ def _walk(node):
             yield from _walk(v)
 
 
+def advisor_calls(path: str | None) -> int:
+    """How many times the advisor has been consulted so far in this transcript.
+
+    The advisor is a server tool: it never goes through the hooks, but each consultation
+    is recorded as a `server_tool_use` block named "advisor".
+    """
+    if not path:
+        return 0
+    count, seen = 0, set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "advisor" not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                for node in _walk(obj):
+                    if node.get("type") == "server_tool_use" and node.get("name") == "advisor":
+                        key = node.get("id") or id(node)
+                        if key not in seen:
+                            seen.add(key)
+                            count += 1
+    except OSError:
+        pass
+    return count
+
+
 def tool_results(path: str | None, ids: Iterable[str]) -> dict[str, bool]:
     """{tool_use_id: is_error} for the requested ids found in a JSONL transcript."""
     wanted = {i for i in ids if i}

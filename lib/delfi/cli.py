@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import sys
+from collections import defaultdict
 
 from . import __version__, config, db, hooks, judge, scoring, survival
 from .util import is_within, norm_path, now, parse_probability, project_of
@@ -56,7 +57,7 @@ def cmd_bet(args) -> int:
                 _out(f"delfi: task bet #{current['id']} is already open for the work in progress "
                      f"(\"{current['claim'][:60]}\"). No new bet registered: carry on with the work.")
                 return 0
-        if args.kind in ("command", "behavior") and session is not None:
+        if args.kind in ("command", "behavior") and session is not None:  # delegations queue up instead
             # A new prediction about "the next command" replaces an older one that never ran.
             conn.execute("UPDATE bets SET status='void', label='superseded', resolver='timeout', resolved_at=? "
                          "WHERE session_id=? AND kind=? AND status='armed'", (now(), session["session_id"], args.kind))
@@ -64,6 +65,8 @@ def cmd_bet(args) -> int:
             status, category = "open", "task:unknown"
         elif args.kind == "command":
             status, category = "armed", "command:pending"
+        elif args.kind == "delegation":
+            status, category = "armed", "delegation:pending"
         else:  # behavior
             status = "open" if args.deferred else "armed"
             category = "behavior:unknown"
@@ -76,6 +79,19 @@ def cmd_bet(args) -> int:
             conn.execute("UPDATE bets SET expect_fail=1 WHERE id=?", (bet["id"],))
     if args.kind == "task":
         _out(f"🎲 #{bet['id']} task bet registered. It will be settled by the user's reply.")
+    hint = _escalation_hint(cfg, session, project, args.kind, p)
+    if hint:
+        _out(hint)
+    if args.kind == "task":
+        return 0
+    elif args.kind == "delegation":
+        _out(f"🎲 #{bet['id']} delegation bet registered ({p:.0%}). Now make the Agent call; "
+             f"add #{bet['id']} to its description if you are delegating several things at once.")
+        if cfg.get("phase") == "feedback":
+            with db.connect() as conn:
+                advice = hooks.routing_advice(conn, project, cfg)
+            if advice:
+                _out(advice)
     elif args.kind == "command" and args.expect_fail:
         _out(f"🎲 #{bet['id']} command bet registered: {p:.0%} that the command FAILS as expected. "
              "Now run the command.")
@@ -87,6 +103,29 @@ def cmd_bet(args) -> int:
         _out(f"🎲 #{bet['id']} behaviour bet registered ({p:.0%}). Your next command is the check: "
              f"it must exit non-zero if the claim is false.")
     return 0
+
+
+def _escalation_hint(cfg: dict, session, project: str, kind: str, p: float) -> str:
+    """Feedback phase only: low stated confidence + an available advisor -> consult it."""
+    if kind not in ("task", "behavior") or session is None or not session["advisor_model"]:
+        return ""
+    if not hooks.escalation_active(cfg):
+        return ""
+    threshold = float(cfg.get("advisor_threshold", 0.7))
+    if p >= threshold:
+        return ""
+    when = "before committing to an approach" if kind == "task" else "before declaring the work done"
+    text = (f"delfi: your confidence is low ({p:.0%}). The advisor ({session['advisor_model']}) is available: "
+            f"consult it {when}.")
+    with db.connect() as conn:
+        past = conn.execute(
+            "SELECT outcome FROM bets WHERE project=? AND kind=? AND p<? AND status IN ('won','lost')",
+            (project, kind, threshold)).fetchall()
+    if len(past) >= 10:
+        rate = sum(r["outcome"] for r in past) / len(past)
+        text += (f" In this project, your {kind} bets below {threshold:.0%} came true {rate:.0%} of the time "
+                 f"(n={len(past)}).")
+    return text
 
 
 def cmd_summary(args) -> int:
@@ -169,6 +208,7 @@ def _bet_detail(r) -> str:
         f"#{r['id']}  {r['kind']}  {r['category']}  {_when(r['created_at'])}",
         f"  claim      {r['claim']}",
         f"  stated     {r['p']:.0%}",
+        f"  by         {r['agent_type'] or 'main agent'} · model {r['model'] or '?'} · effort {r['effort'] or '?'}",
         f"  status     {r['status']}" + (f"  (outcome {r['outcome']})" if r["outcome"] is not None else ""),
         f"  settled by {r['resolver'] or '-'}  {_when(r['resolved_at'])}",
         f"  verdict    {_verdict(r) or '-'}",
@@ -186,6 +226,22 @@ def _bet_detail(r) -> str:
         lines.append("  sampled    chosen at random by delfi")
     if r["expect_fail"]:
         lines.append("  expects    the command to FAIL (stated p is the probability that it fails)")
+    if r["skills"]:
+        lines.append(f"  used       {r['skills'].replace(',', ', ')}")
+    if r["advisor_model"]:
+        lines.append(f"  advisor    {r['advisor_model']}, consulted {r['advisor_calls'] or 0} times")
+    if r["planned_by"]:
+        lines.append(f"  planned by {r['planned_by']} (plan mode)")
+    if r["kind"] == "delegation":
+        with db.connect() as conn:
+            d = conn.execute("SELECT * FROM delegations WHERE bet_id=?", (r["id"],)).fetchone()
+        if d is not None:
+            model = d["resolved_model"] or d["requested_model"] or "inherited model"
+            cost = f", {d['total_tokens']} tokens" if d["total_tokens"] else ""
+            time_ = f", {d['duration_ms'] / 1000:.0f}s" if d["duration_ms"] else ""
+            lines.append(f"  worker     {d['subagent_type']} on {model}{cost}{time_}")
+        if r["task_id"]:
+            lines.append(f"  for task   #{r['task_id']}")
     if r["survival_rate"] is not None:
         lines.append(f"  survival   {r['survival_rate']:.0%} of the lines still intact ({_when(r['survival_at'])})")
     for title, key in (("request", "request"), ("delivered", "delivered"), ("user reply", "reply_excerpt")):
@@ -283,6 +339,11 @@ def cmd_status(args) -> int:
     else:
         _out("hooks: NOT SEEN in this project yet. Start a new session after installing; if this persists, "
              "the hooks are not running (on Windows they need Git Bash).")
+    with db.connect() as conn:
+        s = _session_for_cwd(conn)
+    adv = (s["advisor_model"] if s is not None else None) or hooks.advisor_model(os.getcwd())
+    _out(f"advisor: {adv or 'not configured'}" + (
+        f"   escalation hints: {'on' if hooks.escalation_active(cfg) else 'off (baseline)'}" if adv else ""))
     jb = judge.backend()
     _out("judge: " + {"api": "independent model via ANTHROPIC_API_KEY",
                       "claude-cli": "independent model via the claude CLI (hooks disabled)",
@@ -314,6 +375,37 @@ def cmd_phase(args) -> int:
         cfg["phase"] = args.value
         config.save(cfg)
     _out(f"delfi phase: {cfg['phase']}")
+    return 0
+
+
+def cmd_delegations(args) -> int:
+    """What the coordinator delegated, to which model, how often it was usable, at what cost."""
+    with db.connect() as conn:
+        project = _project(conn)
+        q = ("SELECT d.*, b.status AS bet_status, b.p AS bet_p FROM delegations d LEFT JOIN bets b ON b.id=d.bet_id"
+             + ("" if args.all else " WHERE d.project=?"))
+        rows = conn.execute(q + " ORDER BY d.created_at DESC", () if args.all else (project,)).fetchall()
+    if not rows:
+        _out("delfi: no delegations to subagents recorded yet.")
+        return 0
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["subagent_type"], r["resolved_model"] or r["requested_model"] or "inherit")].append(r)
+    _out(f"{'subagent':<20} {'model':<22} {'runs':>5} {'avg tokens':>11} {'avg time':>9} {'usable':>9} "
+         f"{'stated':>7} {'tokens/usable':>14}")
+    for (kind, model), items in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        tokens = [i["total_tokens"] for i in items if i["total_tokens"]]
+        times = [i["duration_ms"] for i in items if i["duration_ms"]]
+        settled = [i for i in items if i["bet_status"] in ("won", "lost")]
+        won = sum(1 for i in settled if i["bet_status"] == "won")
+        stated = [i["bet_p"] for i in settled]
+        per_usable = f"{sum(tokens) / won / 1000:.0f}k" if tokens and won else "-"
+        _out(f"{kind[:20]:<20} {str(model)[:22]:<22} {len(items):>5} "
+             f"{(sum(tokens) // len(tokens)) if tokens else '-':>11} "
+             f"{(f'{sum(times) / len(times) / 1000:.0f}s') if times else '-':>9} "
+             f"{(f'{won}/{len(settled)}') if settled else '-':>9} "
+             f"{(f'{sum(stated) / len(stated):.0%}') if stated else '-':>7} {per_usable:>14}")
+    _out("\nusable = delegation bets won / settled: the result was used without redoing or re-delegating it.")
     return 0
 
 
@@ -366,7 +458,9 @@ def cmd_rejudge(args) -> int:
 # ---------------------------------------------------------- export / merge
 
 EXPORT_FIELDS = ["uid", "kind", "category", "resolver", "label", "heuristic_label", "p", "status", "outcome",
-                 "sampled", "deferred", "expect_fail", "survival_rate", "model", "phase"]
+                 "sampled", "deferred", "expect_fail", "survival_rate", "model", "effort", "phase",
+                 "advisor_model", "advisor_calls", "planned_by"]
+BUILTIN_AGENTS = {"Explore", "Plan", "general-purpose", "statusline-setup"}
 
 
 def _iso_week(ts: float) -> str:
@@ -383,6 +477,12 @@ def export_records(rows: list[dict], cfg: dict) -> list[dict]:
             # The command's real exit status, also for --expect-fail bets (where winning means it failed).
             exited_ok = (r.get("outcome") == 1) != bool(r.get("expect_fail"))
             rec["label"] = "exit 0" if exited_ok else "failed"
+        # Custom subagent and skill names can reveal internal tooling: only built-ins are named.
+        at = r.get("agent_type")
+        rec["agent_type"] = None if at is None else (at if at in BUILTIN_AGENTS else "custom")
+        if (rec["category"] or "").startswith("delegation:") and rec["category"][11:] not in BUILTIN_AGENTS | {"pending"}:
+            rec["category"] = "delegation:custom"
+        rec["skills_used"] = len([s for s in (r.get("skills") or "").split(",") if s])
         rec["dev"] = cfg["dev_id"]
         rec["repo"] = "r-" + hashlib.sha256((cfg["salt"] + r["project"]).encode()).hexdigest()[:8]
         rec["week"] = _iso_week(r["created_at"])
@@ -435,7 +535,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     b = sub.add_parser("bet", help="register a prediction")
-    b.add_argument("kind", choices=["task", "command", "behavior"])
+    b.add_argument("kind", choices=["task", "command", "behavior", "delegation"])
     b.add_argument("p", help="probability, e.g. 0.8 or 80%%")
     b.add_argument("claim", nargs="+")
     b.add_argument("--deferred", action="store_true", help="behaviour verified elsewhere, settled by the user")
@@ -457,15 +557,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("report", help="calibration report")
     r.add_argument("--all", action="store_true", help="all projects")
-    r.add_argument("--by", choices=["kind", "category", "model", "phase"], help="group the report")
+    r.add_argument("--by", choices=["kind", "category", "model", "effort", "agent_type", "skills", "advisor",
+                                    "plan", "phase"],
+                   help="group the report")
     r.set_defaults(func=cmd_report)
 
     bl = sub.add_parser("bets", help="list bets, or show one in detail")
     bl.add_argument("id", type=int, nargs="?", help="show this bet in detail")
     bl.add_argument("--all", action="store_true", help="all projects")
     bl.add_argument("--limit", type=int, default=20)
-    bl.add_argument("--kind", choices=["task", "command", "behavior"])
-    bl.add_argument("--status", choices=["open", "armed", "bound", "awaiting", "won", "lost", "void", "expired"])
+    bl.add_argument("--kind", choices=["task", "command", "behavior", "delegation"])
+    bl.add_argument("--status", choices=["open", "armed", "bound", "delivered", "awaiting", "won", "lost", "void",
+                                         "expired"])
     bl.add_argument("--judged", action="store_true", help="only verdicts given by the judge")
     bl.add_argument("--disagree", action="store_true", help="only verdicts where the judge overruled the keywords")
     bl.add_argument("--sample", type=int, metavar="N", help="N random bets in detail, for a manual audit")
@@ -473,6 +576,10 @@ def build_parser() -> argparse.ArgumentParser:
     bl.set_defaults(func=cmd_bets)
 
     sub.add_parser("doctor", help="check the judge end to end").set_defaults(func=cmd_doctor)
+
+    dg = sub.add_parser("delegations", help="subagent runs: model, tokens, time, bets won/lost")
+    dg.add_argument("--all", action="store_true", help="all projects")
+    dg.set_defaults(func=cmd_delegations)
 
     rj = sub.add_parser("rejudge", help="re-run the independent judge on verdicts from user replies")
     rj.add_argument("--all", action="store_true", help="all projects")
@@ -497,7 +604,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     m = sub.add_parser("merge", help="combined report from several exports")
     m.add_argument("files", nargs="+")
-    m.add_argument("--by", choices=["dev", "repo", "kind", "category", "model", "phase"])
+    m.add_argument("--by", choices=["dev", "repo", "kind", "category", "model", "effort", "agent_type", "advisor",
+                                    "plan", "phase"])
     m.set_defaults(func=cmd_merge)
 
     h = sub.add_parser("hook", help=argparse.SUPPRESS)

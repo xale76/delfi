@@ -31,6 +31,10 @@ DEFAULTS = {
     "arm_minutes": 30,
     # Maximum number of times the Stop hook may block within one turn.
     "max_stop_blocks": 2,
+    "advisor_escalation": "feedback",  # feedback | always | never: when to suggest consulting the advisor
+    "advisor_threshold": 0.7,          # stated p below which consulting the advisor is suggested
+    "delegation_bets": True,           # require a bet before each delegation to a subagent
+    "routing_min_n": 5,                # settled delegations per subagent and model before routing advice
 }
 
 

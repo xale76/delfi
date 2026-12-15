@@ -56,6 +56,11 @@ Run delfi with the Bash tool (not PowerShell), always by this exact path:
    then, as your very next command, run a check that exits non-zero if the claim is false.
    Prefer checks that compare two independent paths (e.g. the page or API result vs a direct database query).
    If the behaviour can only be verified elsewhere (a server, a device), add --deferred instead of a check.
+4. Before each delegation to a subagent (Agent tool):
+     {d} bet delegation <p> "<what the worker must deliver>"
+   p = probability that you can use the worker's result as it is, without redoing it or delegating it again.
+   One bet per delegation, placed in the same order as the Agent calls. To pair them explicitly, put
+   "#<bet id>" in the Agent call's description. The model you choose for the worker is part of the bet.
 
 Rules: p is a probability between 0 and 1. Be calibrated, not optimistic: you are scored with a proper
 scoring rule and stated certainty earns nothing. Never weaken a test or a check to win a bet. If delfi blocks
@@ -96,24 +101,239 @@ def _expire(conn, cfg: dict, project: str) -> None:
     )
     conn.execute(
         """UPDATE bets SET status='expired', resolver='timeout', resolved_at=?
-           WHERE project=? AND status IN ('open','bound','awaiting') AND created_at < ?""",
+           WHERE project=? AND status IN ('open','bound','delivered','awaiting') AND created_at < ?""",
         (t, project, t - cfg["expiry_days"] * 86400),
     )
 
 
+def _effort(data: dict) -> str | None:
+    """Effort level of the current request: the hook's `effort.level`, or $CLAUDE_EFFORT."""
+    e = data.get("effort")
+    if isinstance(e, dict):
+        e = e.get("level")
+    e = e or os.environ.get("CLAUDE_EFFORT")
+    return str(e) if e else None
+
+
 def _session(conn, data: dict, project: str, model: str | None = None):
-    session = db.touch_session(conn, data["session_id"], project, model)
+    db.touch_session(conn, data["session_id"], project, model)
     if data.get("transcript_path"):
         conn.execute("UPDATE sessions SET transcript_path=? WHERE session_id=?",
                      (data["transcript_path"], data["session_id"]))
-    return session
+    effort = _effort(data)
+    if effort and not data.get("agent_id"):  # a subagent may run at another effort: keep the main one
+        conn.execute("UPDATE sessions SET effort=? WHERE session_id=?", (effort, data["session_id"]))
+    if data.get("permission_mode") == "plan" and not data.get("agent_id"):
+        _mark_plan(conn, data["session_id"])
+    return conn.execute("SELECT * FROM sessions WHERE session_id=?", (data["session_id"],)).fetchone()
+
+
+def _mark_plan(conn, session_id: str) -> None:
+    """The main agent is planning (plan mode, e.g. with opusplan): remember which model plans."""
+    row = conn.execute("SELECT model FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+    conn.execute("UPDATE sessions SET plan_model=? WHERE session_id=?",
+                 ((row["model"] if row and row["model"] else "unknown model"), session_id))
+
+
+def advisor_model(cwd: str | None) -> str | None:
+    """The advisor configured for Claude Code here (`advisorModel` in the settings), or None."""
+    if os.environ.get("CLAUDE_CODE_DISABLE_ADVISOR_TOOL") == "1":
+        return None
+    base = os.environ.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
+    for path in (os.path.join(base, ".claude", "settings.local.json"),
+                 os.path.join(base, ".claude", "settings.json"),
+                 os.path.join(os.path.expanduser("~"), ".claude", "settings.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                value = json.load(fh).get("advisorModel")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if value and str(value).lower() not in ("off", "none", "false"):
+            return str(value)
+    return None
+
+
+def _attribute_advisor(conn, session) -> None:
+    """Give new advisor consultations (found in the transcript) to the work they were made for.
+
+    The work in progress if there is one, otherwise the work just handed to the user.
+    """
+    total = transcript.advisor_calls(session["transcript_path"])
+    delta = total - (session["advisor_seen"] or 0)
+    if delta <= 0:
+        return
+    targets = conn.execute("SELECT id FROM bets WHERE session_id=? AND kind='task' AND status='open'",
+                           (session["session_id"],)).fetchall()
+    if not targets:
+        targets = conn.execute("SELECT id FROM bets WHERE session_id=? AND kind='task' ORDER BY id DESC LIMIT 1",
+                               (session["session_id"],)).fetchall()
+    conn.executemany("UPDATE bets SET advisor_calls=COALESCE(advisor_calls, 0)+? WHERE id=?",
+                     [(delta, r["id"]) for r in targets])
+    conn.execute("UPDATE sessions SET advisor_seen=? WHERE session_id=?", (total, session["session_id"]))
+
+
+def escalation_active(cfg: dict) -> bool:
+    """Calibrated escalation is feedback: off during the baseline unless explicitly forced."""
+    mode = cfg.get("advisor_escalation", "feedback")
+    return mode == "always" or (mode == "feedback" and cfg.get("phase") == "feedback")
+
+
+def _record_tool(conn, session, data: dict) -> None:
+    """Skills and MCP servers used: a task done with a skill is not the same task done without it."""
+    tool = data.get("tool_name", "")
+    tin = data.get("tool_input") or {}
+    if tool == "Skill":
+        name = tin.get("skill") or tin.get("name") or tin.get("command") or "?"
+        kind = "skill"
+    elif tool.startswith("mcp__"):
+        name = tool.split("__")[1] if tool.count("__") >= 2 else tool
+        kind = "mcp"
+    else:
+        return
+    conn.execute("INSERT INTO tool_uses(session_id, turn, kind, name, created_at) VALUES (?,?,?,?,?)",
+                 (session["session_id"], session["turn"], kind, str(name)[:80], now()))
+
+
+def _record_delegation(conn, session, data: dict) -> None:
+    tin = data.get("tool_input") or {}
+    conn.execute(
+        """INSERT OR REPLACE INTO delegations(tool_use_id, session_id, project, turn, created_at, subagent_type,
+                                              description, requested_model, prompt)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (data.get("tool_use_id", ""), session["session_id"], session["project"], session["turn"], now(),
+         tin.get("subagent_type") or "general-purpose", str(tin.get("description") or "")[:200],
+         tin.get("model"), str(tin.get("prompt") or "")[:4000]),
+    )
+
+
+def _finish_delegation(conn, data: dict) -> None:
+    """The Agent tool's result says which model really ran, and at what cost in tokens and time."""
+    resp = data.get("tool_response") or {}
+    if not isinstance(resp, dict):
+        return
+    models = resp.get("modelsUsed")
+    resolved = resp.get("resolvedModel")
+    agent_id = resp.get("agentId")
+    conn.execute(
+        """UPDATE delegations SET resolved_model=?, models_used=?, agent_id=?, total_tokens=?, duration_ms=?,
+                                  status=?, finished_at=? WHERE tool_use_id=?""",
+        (resolved, json.dumps(models) if models is not None else None, agent_id, resp.get("totalTokens"),
+         resp.get("totalDurationMs"), resp.get("status"), now(), data.get("tool_use_id", "")),
+    )
+    if agent_id and resolved:
+        # Bets the subagent made carry the main session's model until now: give them the model that ran.
+        conn.execute("UPDATE bets SET model=? WHERE agent_id=?", (resolved, agent_id))
+    row = conn.execute("SELECT * FROM delegations WHERE tool_use_id=?", (data.get("tool_use_id", ""),)).fetchone()
+    bet = db.get_bet(conn, row["bet_id"]) if row is not None and row["bet_id"] else None
+    if bet is None or bet["status"] != "bound":
+        return
+    if resolved:
+        conn.execute("UPDATE bets SET model=? WHERE id=?", (resolved, bet["id"]))
+    status = str(resp.get("status") or "").lower()
+    if status in FAILED_RUNS:
+        db.resolve(conn, bet["id"], outcome=0, status="lost", resolver="delegation", label=f"worker {status}")
+        return
+    task_id = bet["task_id"]
+    if task_id is None:
+        # The worker may have opened the task itself (its edits need a task bet).
+        session = conn.execute("SELECT * FROM sessions WHERE session_id=?", (bet["session_id"],)).fetchone()
+        task = _active_task(conn, session) if session is not None else None
+        task_id = task["id"] if task is not None else None
+    conn.execute("UPDATE bets SET status='delivered', task_id=? WHERE id=?", (task_id, bet["id"]))
+
+
+FAILED_RUNS = {"error", "failed", "failure", "killed", "cancelled", "canceled", "interrupted", "timeout"}
+REDO_SIMILARITY = 0.6
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"\w+", (text or "").lower()) if len(w) > 2}
+
+
+def _similar(a: str, b: str) -> float:
+    wa, wb = _words(a), _words(b)
+    return len(wa & wb) / len(wa | wb) if wa and wb else 0.0
+
+
+def _bind_delegation(conn, session, data: dict):
+    """Pair this Agent call with an armed delegation bet: the one named as #id, otherwise the oldest."""
+    tin = data.get("tool_input") or {}
+    armed = conn.execute("SELECT * FROM bets WHERE session_id=? AND kind='delegation' AND status='armed' "
+                         "ORDER BY id", (session["session_id"],)).fetchall()
+    if not armed:
+        return None
+    tagged = {int(n) for n in re.findall(r"#(\d+)", f"{tin.get('description') or ''} {tin.get('prompt') or ''}")}
+    order = [b for b in armed if b["id"] in tagged] or armed
+    task = _active_task(conn, session)
+    subagent = tin.get("subagent_type") or "general-purpose"
+    for bet in order:
+        # Parallel Agent calls run their hooks at the same time: claim the bet atomically.
+        cur = conn.execute(
+            "UPDATE bets SET status='bound', tool_use_id=?, category=?, model=?, task_id=? "
+            "WHERE id=? AND status='armed'",
+            (data.get("tool_use_id", ""), f"delegation:{subagent}", tin.get("model") or "inherit",
+             task["id"] if task is not None else None, bet["id"]))
+        if cur.rowcount:
+            conn.execute("UPDATE delegations SET bet_id=? WHERE tool_use_id=?", (bet["id"], data.get("tool_use_id", "")))
+            return bet
+    return None
+
+
+def _detect_redo(conn, session, data: dict) -> None:
+    """Delegating again what a worker already delivered means its result was not usable."""
+    tin = data.get("tool_input") or {}
+    text = f"{tin.get('description') or ''} {tin.get('prompt') or ''}"
+    earlier = conn.execute(
+        """SELECT b.id, d.description, d.prompt, d.resolved_model, d.requested_model, d.subagent_type
+           FROM bets b JOIN delegations d ON d.bet_id=b.id
+           WHERE b.session_id=? AND b.kind='delegation' AND b.status='delivered'""",
+        (session["session_id"],)).fetchall()
+    for e in earlier:
+        if _similar(text, f"{e['description'] or ''} {e['prompt'] or ''}") < REDO_SIMILARITY:
+            continue
+        new_model = tin.get("model") or "inherit"
+        old_model = e["resolved_model"] or e["requested_model"] or "inherit"
+        label = "redone" if new_model in (old_model, "inherit") else f"re-routed to {new_model}"
+        db.resolve(conn, e["id"], outcome=0, status="lost", resolver="redo", label=label)
+
+
+def _settle_delegations(conn, project: str) -> None:
+    """Delivered delegations follow the verdict on the work they belong to.
+
+    With no task (research, reviews), a delegation that is not redone by the end of the following
+    turn counts as used.
+    """
+    rows = conn.execute(
+        """SELECT b.*, t.status AS task_status, s.turn AS session_turn FROM bets b
+           LEFT JOIN bets t ON t.id=b.task_id LEFT JOIN sessions s ON s.session_id=b.session_id
+           WHERE b.project=? AND b.kind='delegation' AND b.status='delivered'""", (project,)).fetchall()
+    for r in rows:
+        if r["task_id"] is not None:
+            ts = r["task_status"]
+            if ts == "won":
+                db.resolve(conn, r["id"], outcome=1, status="won", resolver="task", label="task accepted")
+            elif ts == "lost":
+                db.resolve(conn, r["id"], outcome=0, status="lost", resolver="task", label="task corrected")
+            elif ts in ("void", "expired"):
+                db.resolve(conn, r["id"], outcome=None, status=ts, resolver="task", label=f"task {ts}")
+        elif (r["session_turn"] or 0) > (r["turn"] or 0):
+            db.resolve(conn, r["id"], outcome=1, status="won", resolver="delegation", label="used, not redone")
+
+
+def routing_advice(conn, project: str, cfg: dict) -> str:
+    """Feedback phase: what each model delivered per kind of delegation in this project, and at what cost."""
+    rows = conn.execute(
+        """SELECT b.category, b.model, b.p, b.outcome, d.total_tokens FROM bets b
+           LEFT JOIN delegations d ON d.bet_id=b.id
+           WHERE b.project=? AND b.kind='delegation' AND b.status IN ('won','lost')""", (project,)).fetchall()
+    return scoring.routing([dict(r) for r in rows], int(cfg.get("routing_min_n", 5)))
 
 
 def _settle_bound(conn, project: str) -> None:
     """Settle bets whose command ran but whose result event never reached delfi, from the transcript."""
     bound = conn.execute(
         """SELECT b.id, b.tool_use_id, s.transcript_path FROM bets b JOIN sessions s ON s.session_id=b.session_id
-           WHERE b.project=? AND b.status='bound' AND b.tool_use_id IS NOT NULL""",
+           WHERE b.project=? AND b.status='bound' AND b.tool_use_id IS NOT NULL AND b.kind!='delegation'""",
         (project,),
     ).fetchall()
     by_path: dict[str, list] = {}
@@ -234,7 +454,10 @@ def session_start(data: dict) -> dict | None:
         return None
     with db.connect() as conn:
         session = _session(conn, data, project, data.get("model"))
+        conn.execute("UPDATE sessions SET advisor_model=? WHERE session_id=?",
+                     (advisor_model(data.get("cwd")), session["session_id"]))
         _settle_bound(conn, project)
+        _settle_delegations(conn, project)
         _expire(conn, cfg, project)
         survival.check_due(conn, project, cfg["survival_hours"])
         text = session_context(conn, cfg, project, session["session_id"])
@@ -267,6 +490,16 @@ def session_context(conn, cfg: dict, project: str, session_id: str | None) -> st
         prof = scoring.profile(rows, cfg["survival_threshold"])
         if prof:
             parts.append(prof)
+    if cfg.get("phase") == "feedback":
+        routes = routing_advice(conn, project, cfg)
+        if routes:
+            parts.append(routes)
+    adv = conn.execute("SELECT advisor_model FROM sessions WHERE session_id=?", (session_id or "",)).fetchone()
+    if escalation_active(cfg) and adv is not None and adv["advisor_model"]:
+        parts.append(
+            f"An advisor ({adv['advisor_model']}) is available. Consult it when your stated p for a task is below "
+            f"{float(cfg.get('advisor_threshold', 0.7)):.0%}, and before declaring done any work whose behaviour "
+            "bet is below that threshold: that is where your own confidence says help is worth its cost.")
     return "\n\n".join(parts)
 
 
@@ -278,8 +511,10 @@ def user_prompt_submit(data: dict) -> dict | None:
     prompt = data.get("prompt") or ""
     note = ""
     with db.connect() as conn:
-        _session(conn, data, project)
+        session = _session(conn, data, project)
         _settle_bound(conn, project)
+        _settle_delegations(conn, project)
+        _attribute_advisor(conn, session)
         if prompt.strip().startswith("/"):
             db.new_turn(conn, data["session_id"])
             return None  # a slash command is not a verdict on any work
@@ -347,7 +582,10 @@ def pre_tool_use(data: dict) -> dict | None:
             info = signatures.classify_command(command)
             if any(signatures.segment_signature(s).startswith("delfi")
                    for s in signatures.segments(command)):
-                return None  # delfi's own commands are never bet on
+                # Never bet on delfi itself. Remember who is calling, so a subagent's bet is attributed to it.
+                conn.execute("UPDATE sessions SET agent_id=?, agent_type=? WHERE session_id=?",
+                             (data.get("agent_id"), data.get("agent_type"), session["session_id"]))
+                return None
             tool_use_id = data.get("tool_use_id", "")
             _expire(conn, cfg, project)
             behavior = _armed(conn, session["session_id"], "behavior")
@@ -385,6 +623,24 @@ def pre_tool_use(data: dict) -> dict | None:
                     "then run the same command again."
                 )
             return None
+        if tool == "Agent" or tool == "Task":
+            _record_delegation(conn, session, data)
+            _detect_redo(conn, session, data)
+            if _bind_delegation(conn, session, data) is not None or not cfg.get("delegation_bets", True):
+                return None
+            advice = routing_advice(conn, project, cfg) if cfg.get("phase") == "feedback" else ""
+            return _deny(
+                f"delfi: before delegating, register your delegation bet with the Bash tool:\n"
+                f"  {d} bet delegation <p> \"<what the worker must deliver>\"\n"
+                "p = probability that you can use the worker's result without redoing it or delegating it again, "
+                "with the model you are choosing for it. Then retry this call."
+                + (f"\n\n{advice}" if advice else ""))
+        if tool == "ExitPlanMode":
+            _mark_plan(conn, session["session_id"])
+            return None
+        if tool == "Skill" or tool.startswith("mcp__"):
+            _record_tool(conn, session, data)
+            return None
         if tool in EDIT_TOOLS:
             path = tin.get("file_path") or tin.get("notebook_path") or ""
             if path and (is_within(path, str(config.home())) or is_within(path, os.path.expanduser("~/.claude"))):
@@ -411,6 +667,8 @@ def post_tool_use(data: dict) -> dict | None:
                                (data.get("tool_use_id", ""),)).fetchone()
             if bet:
                 _settle_command(conn, bet, failed=False)
+        elif tool in ("Agent", "Task"):
+            _finish_delegation(conn, data)
         elif tool in EDIT_TOOLS:
             conn.execute("UPDATE sessions SET edits_in_turn=edits_in_turn+1 WHERE session_id=?",
                          (session["session_id"],))
@@ -430,6 +688,16 @@ def post_tool_use_failure(data: dict) -> dict | None:
     project = project_of(data.get("cwd"))
     if _disabled(cfg, project):
         return None
+    if data.get("tool_name") in ("Agent", "Task"):
+        with db.connect() as conn:
+            _session(conn, data, project)
+            bet = conn.execute("SELECT * FROM bets WHERE tool_use_id=? AND status='bound' AND kind='delegation'",
+                               (data.get("tool_use_id", ""),)).fetchone()
+            if bet:
+                label = "interrupted" if data.get("is_interrupt") else "worker failed"
+                db.resolve(conn, bet["id"], outcome=None if data.get("is_interrupt") else 0,
+                           status="void" if data.get("is_interrupt") else "lost", resolver="delegation", label=label)
+        return None
     if data.get("tool_name") not in SHELL_TOOLS:
         return None
     with db.connect() as conn:
@@ -439,6 +707,17 @@ def post_tool_use_failure(data: dict) -> dict | None:
         if bet:
             err = (data.get("error") or "").splitlines()[0][:80] if data.get("error") else "failed"
             _settle_command(conn, bet, failed=True, detail=err, interrupted=bool(data.get("is_interrupt")))
+    return None
+
+
+def post_model_switch(data: dict) -> dict | None:
+    """The session's model changed (/model, picker, fallback, opusplan, resume): bets from now on use the new one."""
+    project = project_of(data.get("cwd"))
+    if _disabled(_cfg(), project) or not data.get("to_model"):
+        return None
+    with db.connect() as conn:
+        _session(conn, data, project)
+        conn.execute("UPDATE sessions SET model=? WHERE session_id=?", (data["to_model"], data["session_id"]))
     return None
 
 
@@ -466,6 +745,8 @@ def stop(data: dict) -> dict | None:
     with db.connect() as conn:
         session = _session(conn, data, project)
         _settle_bound(conn, project)
+        _settle_delegations(conn, project)
+        _attribute_advisor(conn, session)
         sid, turn = session["session_id"], session["turn"]
         can_block = session["stop_blocks"] < cfg["max_stop_blocks"]
         msg = data.get("last_assistant_message") or ""
@@ -483,6 +764,8 @@ def stop(data: dict) -> dict | None:
         for b in bets:
             if b["kind"] == "behavior" and b["status"] == "armed":
                 db.resolve(conn, b["id"], outcome=None, status="void", resolver="timeout", label="no-check")
+            elif b["kind"] == "delegation" and b["status"] == "armed":
+                db.resolve(conn, b["id"], outcome=None, status="void", resolver="timeout", label="never delegated")
 
         has_behavior = any(b["kind"] == "behavior" and b["label"] != "no-check" for b in bets)
         if session["edits_in_turn"] > 0 and not has_behavior and can_block:
@@ -502,7 +785,17 @@ def stop(data: dict) -> dict | None:
         handed = conn.execute("SELECT id FROM bets WHERE session_id=? AND kind='task' AND status='open'",
                               (sid,)).fetchall()
         handed_ids = [r["id"] for r in handed]
-        conn.executemany("UPDATE bets SET status='awaiting' WHERE id=?", [(i,) for i in handed_ids])
+        if handed_ids and session["plan_model"]:
+            # The plan made in plan mode (e.g. Opus with opusplan) belongs to the work now handed over.
+            conn.executemany("UPDATE bets SET planned_by=COALESCE(planned_by, ?) WHERE id=?",
+                             [(session["plan_model"], i) for i in handed_ids])
+            conn.execute("UPDATE sessions SET plan_model=NULL WHERE session_id=?", (sid,))
+        for i in handed_ids:
+            started = db.get_bet(conn, i)["created_at"]
+            used = [r["name"] for r in conn.execute(
+                "SELECT DISTINCT kind || ':' || name AS name FROM tool_uses WHERE session_id=? AND created_at>=? "
+                "ORDER BY name", (sid, started))]
+            conn.execute("UPDATE bets SET status='awaiting', skills=? WHERE id=?", (",".join(used) or None, i))
         for b in db.turn_bets(conn, sid, turn):
             if b["kind"] == "behavior":
                 if stack and b["category"].endswith(":unknown"):
@@ -529,6 +822,7 @@ HANDLERS = {
     "post-tool-use-failure": post_tool_use_failure,
     "stop": stop,
     "judge": judge_reply,
+    "post-model-switch": post_model_switch,
 }
 
 

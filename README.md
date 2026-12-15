@@ -15,6 +15,13 @@ where Claude's confidence holds and where it doesn't, on **your** codebase.
 #12 task      date filter on the appointments list  (judgment pending, probability hidden)
 ```
 
+**New in 0.3:** delfi works with the ways Claude Code combines a strong model with lighter ones:
+the [advisor](#delfi-and-the-advisor) (`/advisor`), [subagents](#delfi-and-subagents) running on cheaper
+models, and [`opusplan`](#delfi-and-opusplan). It measures whether the strong model is used where Claude's
+own confidence is low, whether each delegation was worth it, and what a usable result costs per model.
+Since 0.2.3 every bet also records the model, the effort level, the subagent and the skills behind it.
+See the [changelog](CHANGELOG.md).
+
 ## Why
 
 Every team that uses a coding agent makes the same decision many times a day: *can I trust
@@ -39,6 +46,7 @@ the uncomfortable bets. Claude only states the probability.
 |---|---|---|
 | **task** | Before the first file edit for a request | Your verdict, whenever you give it: right after, or later after testing on a server, even in another session. An independent judge decides which work each of your messages is about, and asks you when it can't tell |
 | **command** | Before build, test, migration, deploy and lint commands, plus a random sample of other commands | The command's exit code. `p` is the probability that it succeeds. With `--expect-fail`, the bet is that it fails (for example a test written before the fix), and it is reported separately |
+| **delegation** | Before each delegation to a subagent | Whether Claude could use the worker's result: lost if the worker fails or the same work is delegated again; otherwise it follows your verdict on the task it was part of |
 | **behavior** | Before Claude says "done" after changing files | A check that must exit non-zero if the claim is false, ideally comparing two independent paths. Or `--deferred`, which waits for your verdict when the behaviour can only be verified elsewhere, such as on a server |
 
 Line survival adds a fourth, secondary signal. delfi fingerprints the lines Claude wrote. After
@@ -68,6 +76,88 @@ The judge is a separate model call with every hook disabled, so the agent never 
 own bet. A keyword label is stored next to every verdict, so the error rate of the naive
 method can be measured.
 
+### Calibration has a context
+
+Calibration belongs to a model, at an effort level, with certain tools. It doesn't belong to "the agent"
+in general. Every bet records:
+
+- **the model** that made it, following model switches in the middle of a session (`/model`, fallbacks,
+  `opusplan`);
+- **the effort level** (`low` … `max`);
+- **who made it**: the main agent, or a subagent and its type. For subagents, delfi also records what was
+  delegated, which model the coordinator asked for, which one really ran, and its tokens and time
+  (`delfi delegations`);
+- **the skills and MCP servers** used during the task. An infographic made with a dedicated skill is not
+  the same task as one made without it.
+
+`delfi report --by model|effort|agent_type|skills` separates the results along each of these.
+
+### delfi and the advisor
+
+With the [advisor](https://code.claude.com/docs/en/advisor) on (`/advisor opus`), a cheaper main model
+consults a stronger one at the moments it chooses. Claude decides when, and nothing tells it whether those
+were the right moments. delfi measures this:
+
+- every task bet records whether an advisor was available and **how many times it was consulted** during
+  that work (delfi reads the consultations from the session transcript, because the advisor is a server
+  tool and never passes through the hooks);
+- `delfi report --by advisor` compares the work done with the advisor consulted, available but not
+  consulted, and without an advisor. The question it answers is not whether the advisor helps on average.
+  It asks whether the model consults it **when its own confidence is low**, and whether those tasks then
+  close as often as the confident ones.
+
+In the `feedback` phase, delfi turns this into **calibrated escalation**. When the agent states a task p,
+or a behaviour p, below `advisor_threshold` (default 70%), it is told to consult the advisor before
+committing to an approach or before declaring the work done. Once there is enough data, it is also told
+how often its low-confidence bets came true in this project. The agent's own calibrated confidence then
+decides when the expensive model is worth paying for. During the `baseline` phase nothing is suggested:
+first we measure when the agent consults the advisor on its own.
+
+| setting (`~/.delfi/config.json`) | default | meaning |
+|---|---|---|
+| `advisor_escalation` | `feedback` | `feedback`: hints only in the feedback phase; `always`; `never` |
+| `advisor_threshold` | `0.7` | stated p below which consulting the advisor is suggested |
+
+### delfi and subagents
+
+A coordinator that hands simpler work to subagents on cheaper models (`model: haiku` on the Agent call, or
+in the subagent's definition) chooses the model by feel, and nobody checks the choice afterwards. delfi
+turns each delegation into a bet:
+
+```
+delfi bet delegation 0.7 "unit tests for CalendarService.GetSlots"
+```
+
+`p` is the probability that Claude can use the worker's result as it is. The bet is settled without
+asking Claude:
+
+- **lost** if the worker fails, or if the same work is delegated again (to the same model: *redone*;
+  to another one: *re-routed to sonnet*);
+- otherwise it follows **your verdict** on the task the work belonged to;
+- delegations outside any task (searches, reviews) count as used if they are not redone by the end of
+  the next turn.
+
+`delfi delegations` shows, per subagent and model, the runs, tokens, time, how often the result was
+usable, and the **tokens per usable result**. That last figure is the one that matters: Haiku is cheaper
+per run, but a result that has to be redone costs its own tokens plus the redo's.
+
+In the `feedback` phase, Claude sees these numbers at session start, when it places a delegation bet, and
+when it tries to delegate without one. Then it chooses the worker's model knowing, for example, that in
+this project Haiku delivers usable tests 50% of the time and Sonnet 90%.
+
+| setting | default | meaning |
+|---|---|---|
+| `delegation_bets` | `true` | require a bet before each delegation |
+| `routing_min_n` | `5` | settled delegations per subagent and model before they are shown to Claude |
+
+### delfi and opusplan
+
+With `/model opusplan`, Opus plans in plan mode and Sonnet carries out the plan. The work is done by
+Sonnet, so its bets carry Sonnet as their model. delfi also records **who planned it**: when the work
+started from plan mode, its task bet carries the model that was planning. `delfi report --by plan`
+compares work planned by Opus with work done without plan mode, which tells you whether the plan was
+worth its cost in your project.
+
 ### Design principles
 
 - **Claude never chooses when to bet.** Hooks block the tool call until a bet exists, and they
@@ -96,17 +186,42 @@ uses for its shell). There are no Python dependencies.
 
 Then start a new session. That's all. Keep working as you normally do.
 
+### Updating
+
+Claude Code updates plugins on its own only for Anthropic's official marketplaces. For delfi,
+auto-update is **off** until you turn it on. Turn it on once:
+
+1. In Claude Code, run `/plugin` and open the **Marketplaces** tab.
+2. Select `delfi` and turn on auto-update.
+
+From then on, each new session downloads new versions and shows
+`Plugin updated: delfi · Run /reload-plugins to apply`. Run `/reload-plugins`, or just start a new session.
+
+To update by hand instead:
+
+```
+claude plugin update delfi@delfi
+```
+
+Run it in your shell (PowerShell, Terminal), or in Claude Code use `/plugin` → **Installed** → delfi →
+**Update now**. Then start a new session, so that Claude receives the new instructions.
+
+Your data is kept. Bets live in `~/.delfi/delfi.db`, outside the plugin, and new versions add their
+columns to it automatically. `/delfi:status` shows the version you are running. What changed in each
+version is in the [changelog](CHANGELOG.md).
+
 ## Commands
 
 For people:
 
 | Command | What it does |
 |---|---|
-| `/delfi:report` | Calibration report for this project |
+| `/delfi:report [--by ...]` | Calibration report for this project. `--by model`, `effort`, `agent_type`, `skills`, `advisor`, `plan`, `category`, `kind` or `phase` splits it; `--all` covers every project |
 | `/delfi:profile [--full]` | What delfi has learned about Claude here. `--full` shows exactly what Claude receives at session start |
-| `/delfi:status` | Whether delfi is on, its phase, and bet counts |
+| `/delfi:status` | Version, whether delfi is on, its phase, the judge, the advisor in use, and bet counts |
 | `/delfi:bets [id]` | List bets, or one in detail with the request, the reply and the judge's reason. `--disagree` shows where the judge overruled the keywords, and `--sample 20` gives a random audit sample |
 | `/delfi:void [id]` | Void a bet that was judged wrongly (default: the last one) |
+| `delfi delegations` | Delegations per subagent and model: runs, tokens, time, how often the result was usable, tokens per usable result |
 | `/delfi:doctor` | Checks the independent judge end to end on this machine and shows its raw output. Every judge call is also logged to `~/.delfi/judge.log` |
 | `/delfi:off`, `/delfi:on` | Switch delfi off or on for this project |
 
@@ -165,6 +280,7 @@ These are known, and listed so you can judge the data:
 
 ## Roadmap
 
+- Optional automatic routing: delfi sets the worker's model itself, from the cost per usable result
 - Adapters for other agents whose hooks allow enforcement
 - A public, opt-in dataset of calibration in the wild
 

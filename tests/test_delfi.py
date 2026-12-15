@@ -17,7 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from delfi import classify, cli, db, hooks, judge, scoring, signatures, survival  # noqa: E402
+from delfi import classify, cli, config, db, hooks, judge, scoring, signatures, survival  # noqa: E402
 from delfi.util import norm_path, parse_probability  # noqa: E402
 
 
@@ -118,8 +118,10 @@ class Sandbox(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.project = self.tmp / "portal"
         self.project.mkdir()
+        # HOME/USERPROFILE point into the sandbox so the developer's own ~/.claude settings never leak in.
         self.env = mock.patch.dict(os.environ, {"DELFI_HOME": str(self.tmp / "home"),
-                                                "CLAUDE_PROJECT_DIR": str(self.project)})
+                                                "CLAUDE_PROJECT_DIR": str(self.project),
+                                                "HOME": str(self.tmp), "USERPROFILE": str(self.tmp)})
         self.env.start()
         self.old_cwd = os.getcwd()
         os.chdir(self.project)
@@ -795,6 +797,86 @@ class JudgeTests(Sandbox):
         self.assertEqual(legacy["claim"], "legacy bet")
 
 
+class ContextTests(Sandbox):
+    """Calibration belongs to model + effort + tools, not to "Claude" in general."""
+
+    def test_model_effort_and_switch(self):
+        self.hook("session_start", source="startup", model="claude-opus-5-5")
+        self.hook("user_prompt_submit", prompt="fai x")
+        self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "git status"}, tool_use_id="e0",
+                  effort={"level": "high"})
+        self.cli("bet", "command", "0.8", "first")
+        self.hook("post_model_switch", from_model="claude-opus-5-5", to_model="claude-sonnet-5-5", source="command")
+        self.hook("pre_tool_use", tool_name="Bash", tool_input={"command": "git status"}, tool_use_id="e1",
+                  effort={"level": "low"})
+        self.cli("bet", "command", "0.7", "second")
+        with db.connect() as conn:
+            rows = [tuple(r) for r in conn.execute("SELECT claim, model, effort FROM bets ORDER BY id")]
+        self.assertEqual(rows, [("first", "claude-opus-5-5", "high"), ("second", "claude-sonnet-5-5", "low")])
+        code, out = self.cli("report", "--by", "effort")
+        self.assertIn("=== effort: high ===", out)
+
+    def test_subagent_bets_and_delegation(self):
+        self.hook("session_start", source="startup", model="claude-opus-5-5")
+        self.hook("user_prompt_submit", prompt="trova e correggi il bug delle date")
+        call = {"description": "fix date parsing", "prompt": "...", "subagent_type": "general-purpose",
+                "model": "haiku"}
+        # Delegating needs a delegation bet first.
+        self.assertTrue(self.denied(self.hook("pre_tool_use", tool_name="Agent", tool_use_id="ag0", tool_input=call)))
+        self.cli("bet", "delegation", "0.6", "worker fixes date parsing")
+        self.assertIsNone(self.hook("pre_tool_use", tool_name="Agent", tool_use_id="ag1", tool_input=call))
+        # Inside the subagent: its own delfi call, then its command bet.
+        self.hook("pre_tool_use", tool_name="Bash", tool_use_id="s1", agent_id="def456", agent_type="general-purpose",
+                  tool_input={"command": '"C:/developer/delfi/bin/delfi" bet command 0.9 "tests pass"'})
+        self.cli("bet", "command", "0.9", "tests pass")
+        self.hook("pre_tool_use", tool_name="Bash", tool_use_id="s2", agent_id="def456",
+                  agent_type="general-purpose", tool_input={"command": "pytest tests/test_dates.py"})
+        self.hook("post_tool_use_failure", tool_name="Bash", tool_use_id="s2", error="Exit code 1")
+        self.hook("post_tool_use", tool_name="Agent", tool_use_id="ag1", tool_response={
+            "status": "completed", "agentId": "def456", "resolvedModel": "claude-haiku-5-5",
+            "modelsUsed": ["claude-haiku-5-5"], "totalTokens": 18500, "totalDurationMs": 42000})
+        # Back in the main thread: its bet is the coordinator's own.
+        self.hook("pre_tool_use", tool_name="Bash", tool_use_id="m1",
+                  tool_input={"command": '"C:/developer/delfi/bin/delfi" bet command 0.8 "tests pass now"'})
+        self.cli("bet", "command", "0.8", "tests pass now")
+        with db.connect() as conn:
+            rows = [tuple(r) for r in conn.execute(
+                "SELECT claim, status, model, agent_id, agent_type FROM bets ORDER BY id")]
+            d = conn.execute("SELECT * FROM delegations WHERE tool_use_id='ag1'").fetchone()
+        self.assertEqual(rows, [
+            ("worker fixes date parsing", "delivered", "claude-haiku-5-5", None, None),
+            ("tests pass", "lost", "claude-haiku-5-5", "def456", "general-purpose"),
+            ("tests pass now", "armed", "claude-opus-5-5", None, None),
+        ])
+        self.assertEqual((d["requested_model"], d["resolved_model"], d["total_tokens"]),
+                         ("haiku", "claude-haiku-5-5", 18500))
+        code, out = self.cli("delegations")
+        self.assertIn("general-purpose", out)
+        self.assertIn("claude-haiku-5-5", out)
+        code, out = self.cli("bets", "1")
+        self.assertIn("worker     general-purpose on claude-haiku-5-5, 18500 tokens, 42s", out)
+        code, out = self.cli("bets", "2")
+        self.assertIn("by         general-purpose · model claude-haiku-5-5", out)
+
+    def test_skills_used_during_a_task(self):
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="fammi un'infografica dei dati di vendita")
+        self.cli("bet", "task", "0.6", "infografica vendite")
+        self.hook("pre_tool_use", tool_name="Skill", tool_input={"skill": "infographic-maker"}, tool_use_id="k1")
+        self.hook("pre_tool_use", tool_name="mcp__gdrive__search", tool_input={"q": "vendite"}, tool_use_id="k2")
+        self.hook("stop", last_assistant_message="Ecco l'infografica.\n── delfi ──", stop_hook_active=False)
+        with db.connect() as conn:
+            bet = conn.execute("SELECT * FROM bets").fetchone()
+        self.assertEqual(bet["skills"], "mcp:gdrive,skill:infographic-maker")
+        code, out = self.cli("report", "--by", "skills")
+        self.assertIn("=== skills: skill:infographic-maker ===", out)
+        out_file = self.tmp / "e.jsonl"
+        self.cli("export", "-o", str(out_file))
+        text = out_file.read_text(encoding="utf-8")
+        self.assertNotIn("infographic", text)      # skill names stay on this machine
+        self.assertEqual(json.loads(text.splitlines()[0])["skills_used"], 2)
+
+
 class SymlinkedProjectTests(Sandbox):
     """macOS: CLAUDE_PROJECT_DIR=/var/... while the shell's cwd is /private/var/...
 
@@ -827,6 +909,217 @@ class SymlinkedProjectTests(Sandbox):
         self.assertTrue(self.denied(self.hook("pre_tool_use", tool_name="Write", tool_input=edit, tool_use_id="1")))
         self.cli("bet", "task", "0.7", "hello")
         self.assertIsNone(self.hook("pre_tool_use", tool_name="Write", tool_input=edit, tool_use_id="2"))
+
+
+class AdvisorTests(Sandbox):
+    """The advisor (/advisor opus): which work it was consulted on, and calibrated escalation."""
+
+    def set_advisor(self, value="opus"):
+        settings = self.project / ".claude"
+        settings.mkdir(exist_ok=True)
+        (settings / "settings.json").write_text(json.dumps({"advisorModel": value}), encoding="utf-8")
+
+    @staticmethod
+    def advisor_line(n):
+        return json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "server_tool_use", "id": f"srvtoolu_{n}", "name": "advisor", "input": {}},
+            {"type": "advisor_tool_result", "tool_use_id": f"srvtoolu_{n}", "content": {}}]}}) + "\n"
+
+    def turn(self, log, prompt, p, consultations):
+        self.hook("user_prompt_submit", prompt=prompt, transcript_path=str(log))
+        self.cli("bet", "task", str(p), prompt)
+        with open(log, "a", encoding="utf-8") as fh:
+            for _ in range(consultations):
+                fh.write(self.advisor_line(self.tool_id()))
+        self.hook("stop", last_assistant_message="done", stop_hook_active=False, transcript_path=str(log))
+
+    def test_consultations_are_counted_per_task(self):
+        self.set_advisor("opus")
+        log = self.tmp / "t.jsonl"
+        log.write_text("", encoding="utf-8")
+        self.hook("session_start", source="startup", model="claude-sonnet-5-5", transcript_path=str(log))
+        self.turn(log, "refactor the booking service", 0.55, 2)
+        self.turn(log, "rename a label", 0.95, 0)
+        with db.connect() as conn:
+            rows = conn.execute("SELECT advisor_model, advisor_calls FROM bets ORDER BY id").fetchall()
+        self.assertEqual([(r["advisor_model"], r["advisor_calls"]) for r in rows], [("opus", 2), ("opus", None)])
+        with db.connect() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM bets")]
+        text = scoring.report(rows, 0.8, group_key="advisor")
+        self.assertIn("advisor consulted", text)
+        self.assertIn("advisor available, not consulted", text)
+        code, out = self.cli("bets", "1")
+        self.assertIn("advisor    opus, consulted 2 times", out)
+
+    def test_no_advisor_configured(self):
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="x")
+        code, out = self.cli("bet", "task", "0.4", "hard thing")
+        self.assertNotIn("advisor", out)
+        code, out = self.cli("status")
+        self.assertIn("advisor: not configured", out)
+
+    def test_advisor_off_is_not_an_advisor(self):
+        self.set_advisor("off")
+        self.assertIsNone(hooks.advisor_model(str(self.project)))
+
+    def context(self, sid):
+        with db.connect() as conn:
+            return hooks.session_context(conn, config.load(), norm_path(str(self.project)), sid)
+
+    def test_escalation_hint_only_in_feedback_phase(self):
+        self.set_advisor("opus")
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="x")
+        code, out = self.cli("bet", "task", "0.5", "migrate the scheduler")
+        self.assertNotIn("consult it", out)  # baseline: the agent's natural behaviour is what we measure
+        ctx = self.context(self.sid)
+        self.assertNotIn("advisor", ctx)
+        self.cli("phase", "feedback")
+        self.hook("session_start", source="resume", session_id="sess-2")
+        self.hook("user_prompt_submit", prompt="y", session_id="sess-2")
+        with mock.patch.object(cli, "_session_for_cwd",
+                               lambda conn: conn.execute("SELECT * FROM sessions WHERE session_id='sess-2'")
+                               .fetchone()):
+            code, out = self.cli("bet", "task", "0.5", "migrate the scheduler")
+            self.assertIn("consult it before committing to an approach", out)
+            code, out = self.cli("bet", "behavior", "0.9", "tests pass")
+            self.assertNotIn("consult", out)  # confident: no escalation
+        ctx = self.context("sess-2")
+        self.assertIn("An advisor (opus) is available", ctx)
+        status = self.cli("status")[1]
+        self.assertIn("escalation hints: on", status)
+
+
+class DelegationTests(Sandbox):
+    """The coordinator bets on each delegation; redoing it, the task verdict or time settle the bet."""
+
+    def start(self):
+        self.hook("session_start", source="startup", model="claude-opus-5-5")
+        self.hook("user_prompt_submit", prompt="aggiungi i test per il calendario")
+
+    def delegate(self, tid, p, claim, description, prompt, model="haiku", subagent="general-purpose",
+                 status="completed", tokens=20000, finish=True):
+        if p is not None:
+            self.cli("bet", "delegation", str(p), claim)
+        call = {"description": description, "prompt": prompt, "subagent_type": subagent}
+        if model:
+            call["model"] = model
+        out = self.hook("pre_tool_use", tool_name="Agent", tool_use_id=tid, tool_input=call)
+        if finish and not self.denied(out):
+            self.hook("post_tool_use", tool_name="Agent", tool_use_id=tid, tool_response={
+                "status": status, "agentId": "a-" + tid, "resolvedModel": f"claude-{model or 'opus'}-5-5",
+                "totalTokens": tokens, "totalDurationMs": 30000})
+        return out
+
+    def bets(self):
+        with db.connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM bets WHERE kind='delegation' ORDER BY id")]
+
+    def test_redo_loses_the_bet(self):
+        self.start()
+        prompt = "Write unit tests for CalendarService.GetSlots covering weekends and holidays"
+        self.delegate("ag1", 0.7, "tests for GetSlots", "calendar tests", prompt)
+        self.delegate("ag2", 0.8, "tests for GetSlots, again", "calendar tests", prompt + " and DST changes",
+                      model="sonnet")
+        first, second = self.bets()
+        self.assertEqual((first["status"], first["label"]), ("lost", "re-routed to sonnet"))
+        self.assertEqual(first["category"], "delegation:general-purpose")
+        self.assertEqual(second["status"], "delivered")
+
+    def test_follows_the_task_verdict(self):
+        self.start()
+        self.cli("bet", "task", "0.8", "calendar tests")
+        self.delegate("ag1", 0.7, "tests for GetSlots", "calendar tests", "write the tests")
+        self.hook("stop", last_assistant_message="done", stop_hook_active=False)
+        self.hook("user_prompt_submit", prompt="perfetto, grazie")  # heuristic judge: accepted
+        self.hook("stop", last_assistant_message="ok", stop_hook_active=False)
+        bet = self.bets()[0]
+        self.assertEqual((bet["status"], bet["label"], bet["resolver"]), ("won", "task accepted", "task"))
+
+    def test_research_without_task_counts_as_used_if_not_redone(self):
+        self.start()
+        self.delegate("ag1", 0.9, "find where slots are computed", "find slot code", "search the repo",
+                      model=None, subagent="Explore")
+        self.hook("stop", last_assistant_message="found", stop_hook_active=False)
+        self.assertEqual(self.bets()[0]["status"], "delivered")
+        self.hook("user_prompt_submit", prompt="ok, ora spiegami come funziona")
+        self.hook("stop", last_assistant_message="explained", stop_hook_active=False)
+        bet = self.bets()[0]
+        self.assertEqual((bet["status"], bet["label"], bet["model"]), ("won", "used, not redone", "claude-opus-5-5"))
+
+    def test_parallel_delegations_pair_by_tag(self):
+        self.start()
+        self.cli("bet", "delegation", "0.9", "search api docs")
+        self.cli("bet", "delegation", "0.5", "migrate the scheduler")
+        self.delegate("ag1", None, "", "migrate scheduler #2", "migrate the scheduler to Quartz", finish=False)
+        self.delegate("ag2", None, "", "api docs", "find the API docs", finish=False)
+        rows = {b["claim"]: b["tool_use_id"] for b in self.bets()}
+        self.assertEqual(rows, {"search api docs": "ag2", "migrate the scheduler": "ag1"})
+
+    def test_failed_worker_loses(self):
+        self.start()
+        self.delegate("ag1", 0.8, "x", "x", "x", finish=False)
+        self.hook("post_tool_use_failure", tool_name="Agent", tool_use_id="ag1", error="agent crashed")
+        self.assertEqual((self.bets()[0]["status"], self.bets()[0]["label"]), ("lost", "worker failed"))
+
+    def test_unused_bet_is_void_at_stop(self):
+        self.start()
+        self.cli("bet", "delegation", "0.8", "never launched")
+        self.hook("stop", last_assistant_message="done", stop_hook_active=False)
+        self.assertEqual(self.bets()[0]["label"], "never delegated")
+
+    def test_routing_advice_in_feedback(self):
+        self.start()
+        for i in range(6):
+            self.delegate(f"h{i}", 0.8, f"task {i}", f"unique job {i}", f"alpha{i} beta{i} gamma{i}", tokens=10000)
+            self.delegate(f"r{i}", None, "", f"unique job {i} again", f"alpha{i} beta{i} gamma{i} delta",
+                          model="sonnet") if i < 3 else None
+            self.delegate(f"s{i}", 0.9, f"task s{i}", f"other job {i}", f"one{i} two{i} three{i}", model="sonnet",
+                          tokens=30000)
+        self.hook("stop", last_assistant_message="x", stop_hook_active=False)
+        self.hook("user_prompt_submit", prompt="next")
+        self.hook("stop", last_assistant_message="y", stop_hook_active=False)
+        self.cli("phase", "feedback")
+        self.hook("user_prompt_submit", prompt="ancora")
+        out = self.hook("pre_tool_use", tool_name="Agent", tool_use_id="z",
+                        tool_input={"description": "z", "prompt": "zz", "subagent_type": "general-purpose"})
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("general-purpose on claude-haiku-5-5: usable 3/6 (50%), you stated 80%", reason)
+        self.assertIn("~20k tokens per usable result", reason)
+        code, text = self.cli("delegations")
+        self.assertIn("3/6", text)
+
+    def test_export_hides_custom_subagent_names(self):
+        self.start()
+        self.delegate("ag1", 0.8, "x", "x", "x", subagent="paginemediche-sql-reviewer")
+        rec = cli.export_records(self.bets(), config.load())[0]
+        self.assertEqual(rec["category"], "delegation:custom")
+
+
+class PlanModeTests(Sandbox):
+    def test_opusplan_task_records_the_planner(self):
+        self.hook("session_start", source="startup", model="claude-sonnet-5-5")
+        self.hook("post_model_switch", from_model="claude-sonnet-5-5", to_model="claude-opus-5-5", source="opusplan")
+        self.hook("user_prompt_submit", prompt="progetta la nuova agenda", permission_mode="plan")
+        self.hook("pre_tool_use", tool_name="ExitPlanMode", tool_input={"plan": "..."}, tool_use_id="p1",
+                  permission_mode="plan")
+        self.hook("post_model_switch", from_model="claude-opus-5-5", to_model="claude-sonnet-5-5", source="opusplan")
+        self.cli("bet", "task", "0.7", "new agenda")
+        self.hook("stop", last_assistant_message="done", stop_hook_active=False)
+        # A later task without plan mode.
+        self.hook("user_prompt_submit", prompt="cambia il colore", permission_mode="default")
+        self.cli("bet", "task", "0.9", "colour")
+        self.hook("stop", last_assistant_message="done", stop_hook_active=False)
+        with db.connect() as conn:
+            rows = [(r["claim"], r["model"], r["planned_by"]) for r in conn.execute("SELECT * FROM bets")]
+        self.assertEqual(rows, [("new agenda", "claude-sonnet-5-5", "claude-opus-5-5"),
+                                ("colour", "claude-sonnet-5-5", None)])
+        with db.connect() as conn:
+            text = scoring.report([dict(r) for r in conn.execute("SELECT * FROM bets")], 0.8, group_key="plan")
+        self.assertIn("planned by claude-opus-5-5", text)
+        self.assertIn("no plan mode", text)
+        self.assertIn("planned by claude-opus-5-5 (plan mode)", self.cli("bets", "1")[1])
 
 
 class PathTests(unittest.TestCase):
