@@ -447,7 +447,7 @@ class EndToEndTests(Sandbox):
         self.assertIn("1 bets from 2 files", out)
 
 
-class JudgeTests(Sandbox):
+class JudgeHelpers(Sandbox):
     def turn_with_task(self, request, delivered, p="0.9"):
         self.hook("session_start", source="startup")
         self.hook("user_prompt_submit", prompt=request)
@@ -464,8 +464,8 @@ class JudgeTests(Sandbox):
 
         def fake_ask(prompt, ids, raw=None):
             self.model_calls += 1
-            works = prompt.split("PIECES OF WORK AWAITING THE USER'S VERDICT:", 1)[1].split("THE USER'S MESSAGE:")[0]
-            message = prompt.split("THE USER'S MESSAGE:", 1)[1].split("For EACH piece", 1)[0]
+            works = prompt.split("PIECES OF WORK AWAITING THE USER'S VERDICT:", 1)[1].split("THE USER'S MESSAGE")[0]
+            message = prompt.split("THE USER'S MESSAGE", 1)[1].split("The question for each piece", 1)[0]
             out = {}
             for block in re.split(r"\n(?=\[#\d+\])", works.strip()):
                 m = re.match(r"\[#(\d+)\]", block)
@@ -489,6 +489,8 @@ class JudgeTests(Sandbox):
         self.cli("bet", "task", p, claim)
         self.hook("stop", last_assistant_message=delivered + "\n── delfi ──", stop_hook_active=False)
 
+
+class JudgeTests(JudgeHelpers):
     def test_change_of_mind_is_not_a_correction(self):
         """First real test: the user changed a format they had specified themselves."""
         request = "Crea hello.py che stampa la data di oggi in formato gg/mm/aaaa e verifica che funzioni."
@@ -602,7 +604,7 @@ class JudgeTests(Sandbox):
 
     def test_ambiguous_message_asks_which_work(self):
         def decide(judged, message, prompt):
-            if message.strip().startswith("<<<ok>>>"):
+            if "<<<ok>>>" in message:
                 return ("ambiguous", "Two pieces of work are open.")
             if "il primo" in message and "ambiguous message about it" in judged:
                 return ("accepted", "Answer to the clarification.") if "filtro data" in judged else \
@@ -766,7 +768,7 @@ class JudgeTests(Sandbox):
             self.assertEqual(judge.backend(), "claude-cli")
             self.assertEqual(judge.ask("prompt", [5]), {5: ("accepted", "approved")})
         text = log.read_text()
-        self.assertIn("-p --model haiku --settings", text)
+        self.assertIn("-p --model sonnet --settings", text)
         self.assertIn("DELFI_DISABLED=1", text)
         self.assertIn('"disableAllHooks": true', text)
 
@@ -1120,6 +1122,55 @@ class PlanModeTests(Sandbox):
         self.assertIn("planned by claude-opus-5-5", text)
         self.assertIn("no plan mode", text)
         self.assertIn("planned by claude-opus-5-5 (plan mode)", self.cli("bets", "1")[1])
+
+
+class RejudgeTests(JudgeHelpers):
+    """Real verdicts from Ale's sessions that the first judge got wrong."""
+
+    def settled(self, claim, status, label, reply):
+        self.hook("session_start", source="startup")
+        self.hook("user_prompt_submit", prompt="request for " + claim)
+        self.cli("bet", "task", "0.6", claim)
+        self.hook("stop", last_assistant_message="delivered " + claim, stop_hook_active=False)
+        with db.connect() as conn:
+            bet = conn.execute("SELECT id FROM bets WHERE claim=?", (claim,)).fetchone()
+            conn.execute("UPDATE bets SET status=?, outcome=?, label=?, resolver='judge', reply_excerpt=? WHERE id=?",
+                         (status, {"won": 1, "lost": 0}.get(status), label, reply, bet["id"]))
+        return bet["id"]
+
+    def test_prompt_has_the_rules(self):
+        prompt = judge.build_prompt([], "x", written=__import__("datetime").datetime(2026, 12, 14, 9, 0).timestamp())
+        for rule in ("tutto ok a parte", "concludi step 3", "\"fatto\"", "label all of them accepted",
+                     "now also add spinners", "I also have these settings", "icon only",
+                     "label it accepted, not new_request", "written 2026-12-14"):
+            self.assertIn(rule, prompt)
+
+    def test_rejudge_fixes_past_verdicts(self):
+        menu = self.settled("menu nuovo", "void", "new_request",
+                            "ok sembra tutto ok a parte: 1) l'esci va in impostazioni 2) solo icona ingranaggio")
+        name = self.settled("APP_NAME nel .env", "won", "accepted", "fatto")
+        good = self.settled("firma da Outlook", "won", "accepted", "allora tutto ok")
+
+        def decide(block, message, prompt):
+            if "a parte" in message:
+                return ("correction", "approval with changes to the delivered menu")
+            if "fatto" in message:
+                return ("unrelated", "the user reports a step they carried out")
+            return ("accepted", "approved")
+        self.use_model(decide)
+
+        code, out = self.cli("rejudge", "--force", "--dry-run")
+        self.assertIn("2 of 3 verdicts would change", out)
+        self.assertEqual(self.bet_of("menu nuovo")["status"], "void")  # dry run: unchanged
+
+        code, out = self.cli("rejudge", "--force")
+        self.assertIn(f"#{menu:<5}  void -> lost  [correction]", out)
+        self.assertIn(f"#{name:<5}   won -> void  [unrelated]", out)
+        self.assertNotIn(f"#{good} ", out)
+        self.assertEqual((self.bet_of("menu nuovo")["status"], self.bet_of("menu nuovo")["outcome"]), ("lost", 0))
+        b = self.bet_of("APP_NAME")
+        self.assertEqual((b["status"], b["label"], b["outcome"]), ("void", "no verdict", None))
+        self.assertEqual(self.bet_of("firma")["status"], "won")
 
 
 class PathTests(unittest.TestCase):

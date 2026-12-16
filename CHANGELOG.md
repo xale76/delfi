@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.2
+
+A sharper judge, after auditing 20 real verdicts (3 wrong, 4 debatable).
+
+- An approval that comes with changes to the delivered work ("ok, but…", "all fine except…") is a
+  correction, and so is pointing out a piece the request implied but the agent left out. Changing
+  something the user had specified, or asking for something the request did not cover, is a change of
+  requirements.
+- "Go on", "next step", operational requests (restart, push) and "done" after the agent gave the user
+  steps to carry out are not verdicts: the bet keeps waiting instead of being voided or won.
+- A general approval ("everything done today is fine") settles every piece of work it covers consistently.
+  The judge is told when the message was written, so "today" keeps its meaning when verdicts are re-judged.
+- An approval that also asks for something new on top is an approval.
+- The judge uses Sonnet by default instead of Haiku. Re-judging 65 real verdicts, Haiku contradicted itself
+  on changes of mind and extensions; Sonnet did not. The reply summary waits up to 25 seconds for it.
+- `delfi rejudge` gains `--dry-run` and `--model` (e.g. a stronger judge for one run), lists every change, calls the model outside database transactions,
+  and voids past verdicts that turn out not to be verdicts.
+
 ## 0.3.1
 
 Subagents and `opusplan`.

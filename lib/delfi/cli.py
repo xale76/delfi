@@ -448,10 +448,19 @@ def cmd_rejudge(args) -> int:
         project = _project(conn)
         q = "SELECT * FROM bets WHERE resolver IN ('user-reply','judge') AND reply_excerpt IS NOT NULL"
         rows = conn.execute(q + ("" if args.all else " AND project=?"), () if args.all else (project,)).fetchall()
-        if not args.force:
-            rows = [r for r in rows if r["resolver"] == "user-reply"]
-        n = judge.rejudge(conn, rows, project)
-    _out(f"delfi: judged {n} of {len(rows)} verdicts.")
+    if not args.force:
+        rows = [r for r in rows if r["resolver"] == "user-reply"]
+    if args.model:
+        judge.MODEL_OVERRIDE = args.model
+    if not rows:
+        _out("delfi: nothing to re-judge.")
+        return 0
+    _out(f"delfi: re-judging {len(rows)} verdicts{' (dry run: nothing is changed)' if args.dry_run else ''}...")
+    changes = judge.rejudge(rows, dry_run=args.dry_run,
+                            progress=lambda n, tot: print(f"  message {n}/{tot}", flush=True))
+    for bet_id, old, new, label, reason in changes:
+        _out(f"#{bet_id:<5} {old:>5} -> {new:<5} [{label}] {reason}")
+    _out(f"delfi: {len(changes)} of {len(rows)} verdicts {'would change' if args.dry_run else 'changed'}.")
     return 0
 
 
@@ -584,6 +593,8 @@ def build_parser() -> argparse.ArgumentParser:
     rj = sub.add_parser("rejudge", help="re-run the independent judge on verdicts from user replies")
     rj.add_argument("--all", action="store_true", help="all projects")
     rj.add_argument("--force", action="store_true", help="also re-judge verdicts already judged")
+    rj.add_argument("--dry-run", action="store_true", help="show what would change without changing it")
+    rj.add_argument("--model", help="judge model for this run only, e.g. sonnet")
     rj.set_defaults(func=cmd_rejudge)
 
     pr = sub.add_parser("profile", help="what the agent would be told about itself")

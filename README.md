@@ -72,9 +72,30 @@ bet it then decides:
 | not about this work | the bet keeps waiting |
 | ambiguous | the bet keeps waiting, and delfi asks you which work you meant |
 
+The question is always the same: did you accept the work **without asking for any change**? So:
+
+- *"ok, all fine except the logout button, it belongs in settings"* is a **correction**: you approved,
+  but not the work as it was delivered. So is pointing out something the request implied and the agent
+  left out.
+- Changing something you yourself had specified, or asking for something the request did not cover
+  (*"now add spinners everywhere"*), is a **change of requirements**. The test: would a careful engineer,
+  given only your request, have been expected to do it?
+- *"go on"*, *"next step"*, *"restart the server"*, and *"done"* after the agent gave you steps to carry
+  out are **not verdicts**. The bet keeps waiting for one.
+- *"everything done today is fine"* settles every piece of work it covers, all in the same way.
+
 The judge is a separate model call with every hook disabled, so the agent never judges its
 own bet. A keyword label is stored next to every verdict, so the error rate of the naive
 method can be measured.
+
+**Auditing the judge.** `delfi bets --kind task --sample 20` shows 20 random verdicts with your request,
+the delivered work, your reply and the judge's reason. If the judge's rules change, `delfi rejudge --all
+--force --dry-run` shows which past verdicts would change, and the same command without `--dry-run`
+applies the changes. `--model` picks the judge model for that run. The live judge uses Sonnet by default: on 65 real verdicts,
+Haiku was unstable on the distinctions above (it contradicted itself on a change of format), while Sonnet got
+them right. To use a cheaper model, set `judge_model_cli` (e.g. `haiku`) or `judge_model_api` in
+`~/.delfi/config.json`. A past verdict that turns out not to be a verdict becomes void, because no other
+verdict will come for that work.
 
 ### Calibration has a context
 

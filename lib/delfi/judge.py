@@ -9,7 +9,7 @@ user's message, in ONE call, and gives a verdict for each:
 
   accepted     -> won
   correction   -> lost
-  new_request  -> void   (the user changed or extended the requirements of THAT work)
+  new_request  -> void   (the user changed what they themselves had asked for in THAT work)
   unrelated    -> stays awaiting (the message is not a verdict on that work)
   ambiguous    -> stays awaiting, and the user is asked which work the message referred to
 
@@ -39,6 +39,7 @@ OUTCOMES = {
     "new_request": ("void", None),
 }
 MAX_BATCH = 20
+MODEL_OVERRIDE: str | None = None  # `delfi rejudge --model sonnet`: a stronger judge for one run
 
 PROMPT = """\
 You are an impartial judge for a calibration study of an AI coding agent. The user works on several pieces \
@@ -48,21 +49,40 @@ time: on one, on several, or on all of them at once (e.g. "everything done today
 PIECES OF WORK AWAITING THE USER'S VERDICT:
 {works}
 
-THE USER'S MESSAGE:
+THE USER'S MESSAGE (written {written}):
 <<<{reply}>>>
 
+The question for each piece of work is: did the user accept it WITHOUT asking for any change to it?
+Words like "today" in the message refer to the date the message was written, shown above.
+
 For EACH piece of work above, give one label about that piece of work only:
-- accepted: the message says this work is fine, works, is approved, or was deployed/tested successfully \
-(also when the message approves a group of work that clearly includes this one).
+- accepted: the message says this work is fine, works, is approved, or was deployed/tested successfully.
 - correction: the message says this work is wrong, broken, or fails to do what its original request asked \
-(explicitly, or as any competent engineer would understand it).
-- new_request: the message changes or extends the requirements of this work after the agent did what was \
-asked (a change of mind is not a correction: if the request said DD/MM/YYYY and the agent did DD/MM/YYYY, \
-asking for YYYY-MM-DD is new_request).
-- unrelated: the message gives no verdict on this work (it asks for different work, talks about other work, \
-or asks a question). Moving on to other work is NOT a verdict.
+(explicitly, or as any competent engineer would understand it). ALSO a correction: an approval that comes \
+with changes to what the agent delivered ("ok, but...", "all fine except...", "tutto ok a parte..."), when \
+the changes concern choices the agent made itself (layout, placement, wording, behaviour) or pieces the \
+original request implied but the agent left out. Pointing out what the agent missed is a correction even when \
+it is phrased as a question or comes with pasted content ("but I also have these settings, ...").
+- new_request: the user changes something THEY had already specified, in the original request or in an \
+earlier instruction it quotes (a change of mind: if the request said DD/MM/YYYY and the agent did DD/MM/YYYY, \
+asking for YYYY-MM-DD is new_request; if the user asked for "icon only" and now wants the label back on \
+mobile, that is new_request). Also new_request: asking for something new that the original request did not \
+cover ("now also add spinners everywhere", "it could even skip the confirmation"), or dropping the work. \
+Test: would a careful engineer, given only the original request, have been expected to do it? If yes and the \
+agent did not, it is a correction; if no, it is new_request.
+If the message approves this work AND asks for something new on top ("ok for the decisions, but could we also \
+try with the other account?"), the work was accepted: label it accepted, not new_request.
+- unrelated: the message gives no verdict on this work. This includes: asking for different work; asking a \
+question; asking to continue, go on, or do the next step ("go on", "concludi step 3", "next phase"); asking \
+the agent to do something operational (restart a server, push, commit); and reporting that the user carried \
+out a step the agent gave them ("done", "fatto", "copied", "installed"), unless the user also says the \
+result works or fails. Moving on is NOT a verdict.
 - ambiguous: the message looks like a verdict, but you cannot tell whether it is about this work or another \
 one (e.g. just "ok" while several are open). Never guess: say ambiguous.
+
+A general approval ("everything is fine", "all done today is ok", "tutto a posto per oggi") applies to EVERY \
+piece of work above that it plausibly covers: label all of them accepted, consistently, unless the message \
+excludes one. Do not accept one and leave another delivered in the same period as unrelated.
 
 Answer with JSON only, no other text, one entry per piece of work:
 {{"verdicts": [{{"id": <number>, "label": "<accepted|correction|new_request|unrelated|ambiguous>", \
@@ -78,7 +98,7 @@ def _when(ts) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "unknown"
 
 
-def build_prompt(bets, reply: str) -> str:
+def build_prompt(bets, reply: str, written: float | None = None) -> str:
     blocks = []
     for b in bets[:MAX_BATCH]:
         block = (f"[#{b['id']}] (delivered {_when(b['created_at'])})\n"
@@ -90,7 +110,7 @@ def build_prompt(bets, reply: str) -> str:
                       f"referred to: <<<{_clip(b['ambiguous_reply'], 300)}>>>. If the message below identifies "
                       "this work, give the verdict that the earlier message expressed.")
         blocks.append(block)
-    return PROMPT.format(works="\n\n".join(blocks), reply=_clip(reply, 1500))
+    return PROMPT.format(works="\n\n".join(blocks), reply=_clip(reply, 1500), written=_when(written or now()))
 
 
 def parse(text: str, ids) -> dict[int, tuple[str, str]]:
@@ -154,7 +174,7 @@ def backend() -> str:
 
 def _ask_api(prompt: str, cfg: dict) -> str:
     body = json.dumps({
-        "model": cfg.get("judge_model_api", "claude-haiku-5-5"),
+        "model": MODEL_OVERRIDE or cfg.get("judge_model_api", "claude-sonnet-5-5"),
         "max_tokens": 1500,
         "messages": [{"role": "user", "content": prompt}],
     }).encode()
@@ -176,7 +196,7 @@ def _ask_cli(prompt: str, cfg: dict, raw: dict | None = None) -> str:
     try:
         env = dict(os.environ, DELFI_DISABLED="1")
         proc = subprocess.run(
-            [exe, "-p", "--model", cfg.get("judge_model_cli", "haiku"), "--settings", settings],
+            [exe, "-p", "--model", MODEL_OVERRIDE or cfg.get("judge_model_cli", "sonnet"), "--settings", settings],
             input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=180, env=env,
         )
@@ -287,19 +307,46 @@ def run_for_prompt(project: str, prompt: str, wait_seconds: float = 15.0) -> int
     return len(verdicts)
 
 
-def rejudge(conn, bets, project: str) -> int:
-    """Re-judge settled verdicts that came from a user's message (CLI `delfi rejudge`)."""
+def rejudge(bets, dry_run: bool = False, progress=None) -> list[tuple]:
+    """Re-judge verdicts that came from a user's message (CLI `delfi rejudge`).
+
+    Each bet is judged again on the message that settled it. If that message turns out not to be a
+    verdict on the work (unrelated or ambiguous), the bet becomes void: the conversation is over, so no
+    other verdict will come. Returns [(bet id, old status, new status, label, reason)] for every change.
+
+    The model is called outside any database transaction, so a long re-judge never blocks the hooks of
+    a session that is running at the same time.
+    """
     by_reply: dict[str, list] = {}
     for b in bets:
         by_reply.setdefault(b["reply_excerpt"] or "", []).append(b)
-    done = 0
-    for reply, group in by_reply.items():
-        verdicts = ask(build_prompt(group, reply), [b["id"] for b in group])
+    changes = []
+    for n, (reply, group) in enumerate(by_reply.items(), 1):
+        if progress:
+            progress(n, len(by_reply))
+        # The message was written when it settled the bet: "today" in it means that day.
+        written = max((b["resolved_at"] or b["created_at"]) for b in group)
+        verdicts = ask(build_prompt(group, reply, written), [b["id"] for b in group])
         for b in group:
             v = verdicts.get(b["id"])
-            if v and v[0] not in ("unrelated", "ambiguous"):
+            if not v:
+                continue  # the model gave no usable answer: keep the old verdict
+            label, reason = v
+            new_status = OUTCOMES[label][0] if label in OUTCOMES else "void"
+            if new_status == b["status"] and (label == b["label"] or label not in OUTCOMES):
+                continue
+            changes.append((b["id"], b["status"], new_status, label, reason))
+            if dry_run:
+                continue
+            with db.connect() as conn:
                 conn.execute("UPDATE bets SET heuristic_label=COALESCE(heuristic_label, ?) WHERE id=?",
                              (b["label"], b["id"]))
-                apply(conn, b, *v, reply)
-                done += 1
-    return done
+                if label in OUTCOMES:
+                    apply(conn, b, label, reason, reply)
+                else:
+                    note(conn, b["id"], f"rejudged {label}: {reason}  <- \"{_clip(reply, 80)}\"")
+                    conn.execute(
+                        """UPDATE bets SET status='void', outcome=NULL, label='no verdict', judge_reason=?,
+                                          resolver='judge', resolved_at=?, ambiguous_reply=NULL WHERE id=?""",
+                        (reason, now(), b["id"]))
+    return changes

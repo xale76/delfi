@@ -725,7 +725,7 @@ def _wait_for_judge(project: str, cfg: dict) -> None:
     """Give the background judge a few seconds, so its verdict appears in this reply's summary."""
     if judge.backend() == "heuristic":
         return
-    deadline = time.time() + float(cfg.get("judge_wait_seconds", 15))
+    deadline = time.time() + float(cfg.get("judge_wait_seconds", 25))
     while time.time() < deadline:
         with db.connect() as conn:
             busy = conn.execute("SELECT 1 FROM bets WHERE project=? AND status='awaiting' AND pending_reply=1 "
