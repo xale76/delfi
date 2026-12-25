@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.3
+
+A second audit of the judge, on 15 corrections: 3 were wrong, all for the same reason.
+
+- A complaint goes only to the work that produced the problem. One message about a missing profile had
+  settled four bets as lost, including a commit and a rename that were fine. A commit, push, package,
+  deploy, rename or restart is now corrected only if the operation itself went wrong.
+- A question about what the agent meant ("what do you mean by registration?") is not a correction unless
+  it reports a defect.
+- Subagent hand-backs (`<agent-message>`) and background task notifications (`<task-notification>`) arrive
+  as user prompts. They are no longer sent to the judge, start no turn, and are not recorded as the
+  user's request.
+
 ## 0.3.2
 
 A sharper judge, after auditing 20 real verdicts (3 wrong, 4 debatable).

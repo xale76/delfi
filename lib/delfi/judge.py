@@ -63,6 +63,10 @@ with changes to what the agent delivered ("ok, but...", "all fine except...", "t
 the changes concern choices the agent made itself (layout, placement, wording, behaviour) or pieces the \
 original request implied but the agent left out. Pointing out what the agent missed is a correction even when \
 it is phrased as a question or comes with pasted content ("but I also have these settings, ...").
+Give a correction ONLY to the piece(s) of work that produced the problem. When several pieces are open, a \
+complaint about one is unrelated to the others. A piece of work that is an operation (commit, push, package, \
+deploy, rename, restart) is corrected only if the operation itself went wrong, never because the content it \
+carried belongs to another piece of work that is wrong.
 - new_request: the user changes something THEY had already specified, in the original request or in an \
 earlier instruction it quotes (a change of mind: if the request said DD/MM/YYYY and the agent did DD/MM/YYYY, \
 asking for YYYY-MM-DD is new_request; if the user asked for "icon only" and now wants the label back on \
@@ -73,7 +77,7 @@ agent did not, it is a correction; if no, it is new_request.
 If the message approves this work AND asks for something new on top ("ok for the decisions, but could we also \
 try with the other account?"), the work was accepted: label it accepted, not new_request.
 - unrelated: the message gives no verdict on this work. This includes: asking for different work; asking a \
-question; asking to continue, go on, or do the next step ("go on", "concludi step 3", "next phase"); asking \
+question, including what the agent meant by a word or how something works, unless it reports a defect; asking to continue, go on, or do the next step ("go on", "concludi step 3", "next phase"); asking \
 the agent to do something operational (restart a server, push, commit); and reporting that the user carried \
 out a step the agent gave them ("done", "fatto", "copied", "installed"), unless the user also says the \
 result works or fails. Moving on is NOT a verdict.

@@ -83,6 +83,8 @@ The question is always the same: did you accept the work **without asking for an
 - *"go on"*, *"next step"*, *"restart the server"*, and *"done"* after the agent gave you steps to carry
   out are **not verdicts**. The bet keeps waiting for one.
 - *"everything done today is fine"* settles every piece of work it covers, all in the same way.
+- A complaint counts only against the work that caused the problem. A commit or a push is not lost
+  because the code it carried was wrong: that code has its own bet.
 
 The judge is a separate model call with every hook disabled, so the agent never judges its
 own bet. A keyword label is stored next to every verdict, so the error rate of the naive

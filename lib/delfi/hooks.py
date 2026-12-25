@@ -503,12 +503,23 @@ def session_context(conn, cfg: dict, project: str, session_id: str | None) -> st
     return "\n\n".join(parts)
 
 
+# Messages Claude Code injects into the conversation as if the user had written them.
+AUTOMATIC_MESSAGES = ("<agent-message", "<task-notification")
+
+
+def is_automatic(prompt: str) -> bool:
+    """A subagent hand-back or a background task notification: not the user speaking."""
+    return prompt.lstrip().startswith(AUTOMATIC_MESSAGES)
+
+
 def user_prompt_submit(data: dict) -> dict | None:
     cfg = _cfg()
     project = project_of(data.get("cwd"))
     if _disabled(cfg, project):
         return None
     prompt = data.get("prompt") or ""
+    if is_automatic(prompt):
+        return None  # not a verdict, not a new request: the turn and the last request stay as they are
     note = ""
     with db.connect() as conn:
         session = _session(conn, data, project)
@@ -558,7 +569,7 @@ def user_prompt_submit(data: dict) -> dict | None:
 def judge_reply(data: dict) -> dict | None:
     """Background hook: decide which awaiting bets this message settles, with the full context."""
     prompt = data.get("prompt") or ""
-    if not prompt.strip() or prompt.strip().startswith("/"):
+    if not prompt.strip() or prompt.strip().startswith("/") or is_automatic(prompt):
         return None
     project = project_of(data.get("cwd"))
     if _disabled(_cfg(), project):

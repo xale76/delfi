@@ -1142,7 +1142,8 @@ class RejudgeTests(JudgeHelpers):
         prompt = judge.build_prompt([], "x", written=__import__("datetime").datetime(2026, 12, 14, 9, 0).timestamp())
         for rule in ("tutto ok a parte", "concludi step 3", "\"fatto\"", "label all of them accepted",
                      "now also add spinners", "I also have these settings", "icon only",
-                     "label it accepted, not new_request", "written 2026-12-14"):
+                     "label it accepted, not new_request", "written 2026-12-14",
+                     "ONLY to the piece(s) of work that produced the problem", "what the agent meant by a word"):
             self.assertIn(rule, prompt)
 
     def test_rejudge_fixes_past_verdicts(self):
@@ -1171,6 +1172,29 @@ class RejudgeTests(JudgeHelpers):
         b = self.bet_of("APP_NAME")
         self.assertEqual((b["status"], b["label"], b["outcome"]), ("void", "no verdict", None))
         self.assertEqual(self.bet_of("firma")["status"], "won")
+
+
+class AutomaticMessageTests(JudgeHelpers):
+    """Subagent hand-backs and task notifications arrive as user prompts, but the user did not write them."""
+
+    def test_notifications_are_not_verdicts_or_requests(self):
+        calls = []
+        self.use_model(lambda block, message, prompt: calls.append(message) or ("unrelated", "-"))
+        self.hook("session_start", source="startup")
+        self.work("aggiungi il profilo editoriale", "profilo editoriale", "Fatto.")
+        for text in ('<task-notification> <task-id>b1</task-id> completed </task-notification>',
+                     '<agent-message from="a1"> [Subagent hand-back] report </agent-message>'):
+            self.assertIsNone(self.hook("user_prompt_submit", prompt=text))
+            self.hook("judge_reply", prompt=text)
+        self.assertEqual(calls, [])
+        b = self.bet_of("profilo editoriale")
+        self.assertEqual((b["status"], b["pending_reply"] or 0), ("awaiting", 0))
+        with db.connect() as conn:
+            s = conn.execute("SELECT last_prompt, turn FROM sessions").fetchone()
+        self.assertEqual(s["last_prompt"], "aggiungi il profilo editoriale")
+        self.hook("user_prompt_submit", prompt="perfetto")
+        self.hook("judge_reply", prompt="perfetto")
+        self.assertEqual(len(calls), 1)
 
 
 class PathTests(unittest.TestCase):
